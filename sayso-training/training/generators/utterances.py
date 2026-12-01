@@ -179,6 +179,12 @@ def request_seed_from_spec(spec: dict[str, Any]) -> str:
             target = spec["spoken_targets"][canonical]
         elif canonical in spec.get("target_names", []):
             target = canonical
+        shut_off = _timer_shut_off_phrasing(call, target, f"{seed_key}:{index}", len(expected.get("calls") or []) == 1)
+        if shut_off is not None:
+            if provenance is not None:
+                provenance.append({"source": "sayso_fallback", "intent": call["name"]})
+            phrases.append(shut_off)
+            continue
         room = _timer_room_phrasing(spec, call, f"{seed_key}:{index}")
         if room is not None:
             if provenance is not None:
@@ -407,6 +413,13 @@ _HALF_DURATION_PHRASES: tuple[tuple[dict[str, int], tuple[str, ...]], ...] = (
 )
 
 _HALF_TIMER_PHRASES = ("start a timer for {half}", "set a timer for {half}")
+_TIMER_SHUT_OFF_PHRASES = (
+    "make sure the timer shut off",
+    "make sure the timer shuts off",
+    "make sure the timer is off",
+    "make sure the timer got shut off",
+)
+_TIMER_SHUT_OFF_SHARE = 0.5
 
 _SPOKEN_PLURALS = {"switch": "outlets", "climate": "thermostats", "cover": "blinds",
                    "media_player": "TVs", "device_class": "devices"}
@@ -441,6 +454,15 @@ _TIMER_ROOM_PHRASES = (
     "set a {delta} timer in the {area}",
     "start a {delta} timer in the {area}",
 )
+
+
+def _timer_shut_off_phrasing(call: dict[str, Any], target: str, seed: str, lone: bool) -> str | None:
+    if not lone or target or call["name"] != "HassCancelTimer" or call.get("arguments"):
+        return None
+    rng = random.Random(zlib.crc32(f"timer-shut-off:{seed}".encode()))
+    if rng.random() >= _TIMER_SHUT_OFF_SHARE:
+        return None
+    return rng.choice(_TIMER_SHUT_OFF_PHRASES)
 
 
 def _timer_room_phrasing(spec: dict[str, Any], call: dict[str, Any], seed: str) -> str | None:
