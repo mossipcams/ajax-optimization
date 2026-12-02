@@ -33,6 +33,20 @@ _CONVERSATIONAL = (
 )
 
 
+_QUESTION_OPENER = re.compile(r"^(?:what|how|is|are|which|when|where|who|do|does|did|will|can|could)\b", re.IGNORECASE)
+
+
+def is_question_request(text: str) -> bool:
+    return bool(_QUESTION_OPENER.match(text.strip())) or text.rstrip().endswith("?")
+
+
+_POLITE_OPENER = re.compile(r"^(?:could you|can you|would you|please)\b", re.IGNORECASE)
+
+
+def _opens_with_wrapper(text: str) -> bool:
+    return bool(_POLITE_OPENER.match(text.strip())) or is_question_request(text)
+
+
 def vary_training_utterance(text: str, rng: random.Random) -> str:
     text = text[:1].lower() + text[1:]
     if re.match(r"^(how|is|are|does|do|did|which)\b", text) or text.endswith("?"):
@@ -72,6 +86,8 @@ def vary_training_utterance(text: str, rng: random.Random) -> str:
             text = rng.choice(alternatives) + text[len(prefix):]
             break
     template = rng.choice(("{action}", "{action}", "{action}", "please {action}", "could you {action}?", "can you {action} for me?"))
+    if _opens_with_wrapper(text) and not re.match(r"^what(?: is|'s) ", text, re.IGNORECASE):
+        template = "{action}"
     if template != "{action}" and text.startswith(("what ", "what's ")):
         text = re.sub(r"^what(?: is|'s) ", "tell me ", text)
     return template.format(action=text)
@@ -822,6 +838,8 @@ def expand_utterance(spec: dict[str, Any]) -> str:
         return spec["request_hint"]
     if category == "conversational":
         action = request_seed_from_spec(spec)
+        if _opens_with_wrapper(action):
+            return action[:1].upper() + action[1:]
         index = zlib.crc32(str(spec.get("candidate_id", "")).encode()) % len(_CONVERSATIONAL)
         template = _CONVERSATIONAL[index]
         return template.format(action=action)

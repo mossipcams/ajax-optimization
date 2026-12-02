@@ -23,6 +23,7 @@ _GENERIC_PHRASE_TAILS: dict[str, tuple[str, ...]] = {
     "lights": ("Floor Lamp", "Desk Lamp", "Table Lamp", "Ceiling Light", "Wall Light"),
     "fans": ("Tower Fan", "Ceiling Fan", "Desk Fan"),
 }
+_INTERCHANGEABLE_DOMAINS = frozenset({"light", "switch"})
 _GENERIC_OPERATIONS: dict[str, tuple[str, ...]] = {
     "lights": ("turn_on", "turn_off", "set_brightness"),
     "fans": ("turn_on", "turn_off"),
@@ -194,6 +195,10 @@ def _light_spec(rng: random.Random, index: int, home: dict[str, Any], evals: fro
     return _spec(index, home, candidates, utterance, alias, "lights", operation)
 
 
+def _interchangeable(candidate_domain: str | None, target_domain: str) -> bool:
+    return candidate_domain == target_domain or {candidate_domain, target_domain} == _INTERCHANGEABLE_DOMAINS
+
+
 def _generic_phrase_spec(rng: random.Random, index: int, home: dict[str, Any], evals: frozenset[str]) -> dict[str, Any] | None:
     taken = _texts(home)
     capability = rng.choice(tuple(_GENERIC_PHRASE_TAILS))
@@ -227,8 +232,10 @@ def _generic_phrase_spec(rng: random.Random, index: int, home: dict[str, Any], e
     )
     home["size"] = len(home["entities"])
     suffix = f" {tail.casefold()}"
+    domain = CAPABILITIES[capability].domain
     candidates = [entity["name"] for entity in home["entities"]
-                  if entity.get("area") == area and entity["name"].casefold().endswith(suffix)]
+                  if entity.get("area") == area and entity["name"].casefold().endswith(suffix)
+                  and _interchangeable(entity.get("domain"), domain)]
     rng.shuffle(candidates)
     operation = rng.choice(_GENERIC_OPERATIONS[capability])
     template = rng.choice(_TEMPLATES[operation])
