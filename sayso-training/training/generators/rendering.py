@@ -41,6 +41,7 @@ def scenario_to_spec(scenario: dict[str, Any]) -> dict[str, Any]:
         "semantic_id": scenario.get("semantic_id"),
         "family": scenario.get("family"),
         "removed_tools": scenario.get("removed_tools", []),
+        "request_intent": scenario.get("request_intent"),
     }
 
 

@@ -609,8 +609,6 @@ def generate_row(
         family = {"action": "ordinary", "status": "status", "no_action": "absence"}.get(kind, family)
         scenario["family"] = family
     spec = scenario_to_spec(scenario)
-    if media_ambiguity:
-        spec["request_intent"] = scenario["request_intent"]
     if family == "absence" and not media_ambiguity and not real_home_row and rng.random() < UNEXPOSED_DOMAIN_RATE:
         unexposed = expected_unexposed_domain(spec["home"], rng)
         if unexposed is not None:
