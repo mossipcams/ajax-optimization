@@ -99,13 +99,54 @@ def finalize_training_utterance(text: str, rng: random.Random, *, upper: bool | 
     return utterance[:1].upper() + utterance[1:] if (drawn if upper is None else upper) else utterance.lower()
 
 
+def _noun_pattern(noun: str) -> re.Pattern[str]:
+    words = ("tv", "television") if noun == "tv" else (noun,)
+    alternatives = "|".join(re.escape(word) for word in words)
+    return re.compile(rf"\b(?:{alternatives})(?:s|es)?\b")
+
+
+def _names_noun(entity: dict[str, Any], noun: str) -> bool:
+    from generators.gold import names_of
+
+    pattern = _noun_pattern(noun.casefold())
+    if any(pattern.search(name.casefold()) for name in names_of(entity)):
+        return True
+    return entity.get("capability") == "media_players" and (entity.get("device_class") or "").casefold() == noun.casefold()
+
+
+def names_other_device(home_entities: list[dict[str, Any]], target: dict[str, Any], phrase: str) -> bool:
+    from generators.gold import names_of
+
+    bare = phrase.casefold().removeprefix("the ")
+    return any(
+        bare in {name.casefold() for name in names_of(entity)}
+        for entity in home_entities
+        if entity.get("name") != target.get("name")
+    )
+
+
+def generic_wording_is_unique(
+    home_entities: list[dict[str, Any]], target: dict[str, Any], area: str, noun: str, phrase: str
+) -> bool:
+    if is_satellite(target) or names_other_device(home_entities, target, phrase):
+        return False
+    return not any(
+        entity.get("name") != target.get("name")
+        and entity.get("domain") == target.get("domain")
+        and (entity.get("area") or "").casefold() == area.casefold()
+        and _names_noun(entity, noun)
+        for entity in home_entities
+    )
+
+
 def apply_bare_media_room_phrasing(spec: dict[str, Any]) -> dict[str, Any]:
     if spec.get("spoken_targets") or spec.get("category") == "ambiguity":
         return spec
     expected = spec.get("expected") or {}
     if expected.get("kind") != "action":
         return spec
-    by_name = {entity["name"]: entity for entity in spec.get("home", {}).get("entities", [])}
+    home_entities = spec.get("home", {}).get("entities", [])
+    by_name = {entity["name"]: entity for entity in home_entities}
     seed = str(spec.get("candidate_id") or spec.get("semantic_id") or spec.get("seed", 0))
     rng = random.Random(zlib.crc32(seed.encode()))
     spoken = dict(spec.get("spoken_targets") or {})
@@ -119,7 +160,9 @@ def apply_bare_media_room_phrasing(spec: dict[str, Any]) -> dict[str, Any]:
         if rng.random() >= 0.55:
             continue
         noun = (entity.get("device_class") or "tv").casefold()
-        spoken[name] = f"the {area.casefold()} {noun}"
+        phrase = f"the {area.casefold()} {noun}"
+        if generic_wording_is_unique(home_entities, entity, area, noun, phrase):
+            spoken[name] = phrase
     if spoken != (spec.get("spoken_targets") or {}):
         spec["spoken_targets"] = spoken
     return spec
@@ -132,15 +175,20 @@ def apply_generic_wording(spec: dict[str, Any]) -> dict[str, Any]:
     if capability in (None, "timers") or not spec.get("target_names"):
         return spec
     area = (spec.get("request_intent") or {}).get("area") or spec["home"]["sayso_entity_area"]
-    by_name = {entity["name"]: entity for entity in spec.get("home", {}).get("entities", [])}
+    home_entities = spec["home"].get("entities", [])
+    by_name = {entity["name"]: entity for entity in home_entities}
     default_noun = _ENTITY_TEMPLATES[capability][0].lower()
+    single_target = (spec.get("expected") or {}).get("kind") != "no_action"
     spoken = {}
     for name in spec["target_names"]:
-        device_class = (by_name.get(name) or {}).get("device_class")
+        entity = by_name.get(name) or {}
+        device_class = entity.get("device_class")
         noun = (spec.get("request_intent") or {}).get("name") or (
             device_class if capability == "media_players" and device_class else default_noun
         )
-        spoken[name] = f"the {area} {noun}"
+        phrase = f"the {area} {noun}"
+        if not single_target or (entity and generic_wording_is_unique(home_entities, entity, area, noun, phrase)):
+            spoken[name] = phrase
     spec["spoken_targets"] = spoken
     return spec
 

@@ -8,7 +8,7 @@ import json
 import random
 from typing import Any
 
-from generators.capability_registry import CAPABILITIES, operation_spec, trainable_operations
+from generators.capability_registry import CAPABILITIES, is_satellite, operation_spec, trainable_operations
 from generators.config import GeneratorConfig
 from generators.deduplication import DuplicateTracker, pair_hash
 from generators.grounding import is_blocked_request, pick_variant
@@ -82,6 +82,7 @@ from generators.utterances import (
     discrimination_utterance,
     expand_utterance,
     finalize_training_utterance,
+    names_other_device,
     request_seed_from_spec,
 )
 from generators.validation import (
@@ -178,7 +179,7 @@ def _contrast_row(
     spec.update(
         family="contrast",
         utterance=item["utterance"],
-        spoken_targets={name: f"the {item['noun'].casefold()}"} if name in present else {},
+        spoken_targets={name: item["spoken"]} if name in present else {},
         removed_tools=item["withheld_tools"],
         full_tool_catalog=True,
         semantic_id=f"{item['contrast_group']}_{position}",
@@ -340,10 +341,7 @@ def generate_row(
             spec = {**candidate, "utterance": utterance}
             break
         if spec is None:
-            raise RuntimeError(
-                f"area scenario {area_scenario!r} slot {slot['index']}: every surface form across "
-                f"{AREA_ESCAPE_SHIFTS} shifts overlaps the eval set (exact or fuzzy)"
-            )
+            return None, "area_eval_overlap"
         spec["full_tool_catalog"] = True
         if spec["utterance"].casefold() in excluded:
             return None, "excluded_prompt"
@@ -634,11 +632,13 @@ def generate_row(
     follow_up_clarify_candidates: list[str] | None = None
     if family == "correction":
         entity = scenario.get("target_entity")
-        if entity is None or entity_name_contains_area(entity):
+        if entity is None or entity_name_contains_area(entity) or is_satellite(entity):
             return None, "family_mismatch"
         spec["correction_wrong_name"] = f"{entity['area']} {entity['name']}"
         area = entity["area"]
         name = entity["name"]
+        if names_other_device(spec["home"]["entities"], entity, f"the {area} {name}"):
+            return None, "family_mismatch"
         spec["spoken_targets"] = {name: f"the {area} {name}"}
     if family == "follow_up":
         candidates = list(expected.get("candidates") or [])

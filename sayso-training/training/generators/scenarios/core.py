@@ -10,11 +10,11 @@ from typing import Any
 
 from generators.capability_registry import (
     CAPABILITIES,
-    SATELLITE_NAME_SUFFIX,
     CapabilitySpec,
     SupportLevel,
     entities_supporting,
     is_satellite,
+    is_satellite_name,
     operation_spec,
     required_features,
     trainable_operations,
@@ -23,10 +23,9 @@ from generators.gold import gold_from_scenario, target_names_from_expected
 from generators.correction import entity_name_contains_area
 from generators.tools import namespaced_tool_name
 from generators.planning import GENERIC_CONTRAST_RATE
-from generators.utterances import _plural
+from generators.utterances import _plural, generic_wording_is_unique
 from generators.homes import (
     _ENTITY_TEMPLATES,
-    _eval_entity_names,
     _random_entity_name,
     device_areas,
     entities_of_capability,
@@ -289,7 +288,8 @@ def _is_timer_pair(index: int, seed: int) -> bool:
 
 
 _GENERIC_CONTRAST_OPERATIONS = frozenset({"turn_on", "turn_off"})
-_GENERIC_CONTRAST_NOUNS = {"lights": ("light",), "media_players": ("speaker", "satellite")}
+_GENERIC_CONTRAST_CAPABILITIES = frozenset({"lights", "media_players"})
+_GENERIC_CONTRAST_NOUNS = {"lights": ("light",)}
 _GENERIC_AREA_FIRST_RATE = 0.6
 
 
@@ -298,16 +298,13 @@ def _inject_generic_target(
 ) -> dict[str, Any] | None:
     area = home["sayso_entity_area"]
     taken = {e["entity_id"].split(".", 1)[1] for e in home["entities"]}
-    if capability == "media_players":
-        name = f"{area} {SATELLITE_NAME_SUFFIX}"
-        if _slug(name) in taken or name.casefold() in _eval_entity_names():
-            return None
-    else:
-        owners = tuple(home.get("owners") or ())
-        name = _random_entity_name(
-            capability, area, len(home["entities"]), index, rng, taken=taken,
-            **({"owners": owners} if owners else {}),
-        )
+    owners = tuple(home.get("owners") or ())
+    name = _random_entity_name(
+        capability, area, len(home["entities"]), index, rng, taken=taken,
+        **({"owners": owners} if owners else {}),
+    )
+    if is_satellite_name(name):
+        return None
     entity = make_entity(
         name=name, capability=capability, area=area,
         floor=home_areas(home)[1].get(area, "Main Floor"), rng=rng,
@@ -321,7 +318,7 @@ def _generic_contrast_target(
     home: dict[str, Any], cap_entities: list[dict[str, Any]], capability: str, operation: str,
     index: int, seed: int,
 ) -> tuple[dict[str, Any], str] | None:
-    if capability not in _GENERIC_CONTRAST_NOUNS or operation not in _GENERIC_CONTRAST_OPERATIONS:
+    if capability not in _GENERIC_CONTRAST_CAPABILITIES or operation not in _GENERIC_CONTRAST_OPERATIONS:
         return None
     rng = random.Random(zlib.crc32(f"generic-contrast:{index}:{seed}".encode()))
     if rng.random() >= GENERIC_CONTRAST_RATE:
@@ -333,18 +330,25 @@ def _generic_contrast_target(
     in_area = [e for e in home["entities"] if e["area"] == area and e["domain"] == domain]
     if not in_area:
         target = _inject_generic_target(home, cap_entities, capability, index, rng)
+        if target is None:
+            return None
     elif len(in_area) == 1 and any(e is in_area[0] for e in cap_entities):
         target = in_area[0]
     else:
         return None
-    if target is None or not entities_supporting([target], capability, operation):
+    if is_satellite(target) or not entities_supporting([target], capability, operation):
         return None
-    if capability == "media_players" and not is_satellite(target):
-        return None
-    noun = rng.choice(_GENERIC_CONTRAST_NOUNS[capability])
+    if capability == "media_players":
+        noun = target.get("device_class") or "tv"
+    else:
+        noun = rng.choice(_GENERIC_CONTRAST_NOUNS[capability])
     if rng.random() < _GENERIC_AREA_FIRST_RATE:
-        return target, f"the {area.lower()} {noun}"
-    return target, f"the {noun} in the {area.lower()}"
+        phrase = f"the {area.lower()} {noun}"
+    else:
+        phrase = f"the {noun} in the {area.lower()}"
+    if not generic_wording_is_unique(home["entities"], target, area, noun, phrase):
+        return target, target["name"]
+    return target, phrase
 
 
 def pick_target(
@@ -462,7 +466,10 @@ def build_scenario(
             cap_entities = [injected]
     remove_canonical_alias_collisions(home["entities"])
     if family == "correction":
-        non_area = [entity for entity in cap_entities if not entity_name_contains_area(entity)]
+        non_area = [
+            entity for entity in cap_entities
+            if not entity_name_contains_area(entity) and not is_satellite(entity)
+        ]
         if non_area:
             cap_entities = non_area
     if robustness == "alias_distractor":

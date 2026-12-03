@@ -811,8 +811,21 @@ def _area_mutation(
     return kinds[rng.choice(sorted(kinds))]
 
 
+def contrast_spoken(variants: list[tuple[dict[str, Any], dict[str, Any]]], name: str, noun: str) -> str:
+    from generators.utterances import generic_wording_is_unique
+
+    phrase = f"the {noun.casefold()}"
+    for home, expected in variants:
+        if expected.get("kind") not in ("action", "status"):
+            continue
+        target = next((item for item in home["entities"] if item["name"] == name), None)
+        if target is None or not generic_wording_is_unique(home["entities"], target, target["area"], noun, phrase):
+            return name
+    return phrase
+
+
 def contrast_command(
-    household: dict[str, Any], name: str, expected: dict[str, Any], noun: str, group_id: str
+    household: dict[str, Any], name: str, expected: dict[str, Any], spoken: str, group_id: str
 ) -> str:
     import zlib
 
@@ -822,7 +835,7 @@ def contrast_command(
     spec = {
         "expected": expected,
         "target_names": [name],
-        "spoken_targets": {name: f"the {noun.casefold()}"},
+        "spoken_targets": {name: spoken},
         "home": household,
     }
     for retry in range(_COMMAND_RETRIES):
@@ -907,12 +920,15 @@ def _build_contrast_group(
     }
     group_id = f"contrast_{index:06d}_{_slug(name)}_{operation}"
     base_expected = contrast_gold(base_home, capability, operation, noun, seed=index)
-    command = contrast_command(base_home, name, base_expected, noun, group_id)
     homes = [("base", base_home), *((axis, mutations[axis]()) for axis in chosen)]
+    expecteds = [contrast_gold(mutated, capability, operation, noun, seed=index) for _, mutated in homes]
+    spoken = contrast_spoken(
+        [(mutated, expected) for (_, mutated), expected in zip(homes, expecteds)], name, noun
+    )
+    command = contrast_command(base_home, name, base_expected, spoken, group_id)
     group = []
-    for position, (axis, mutated) in enumerate(homes):
+    for position, ((axis, mutated), expected) in enumerate(zip(homes, expecteds)):
         mutated["home_id"] = f"{group_id}_{position}"
-        expected = contrast_gold(mutated, capability, operation, noun, seed=index)
         group.append({
             "family": f"contrast_{axis}",
             "phrasing_seed": group_id,
@@ -927,6 +943,7 @@ def _build_contrast_group(
             "home": mutated,
             "target_name": name,
             "noun": noun,
+            "spoken": spoken,
             "withheld_tools": withheld_tools(mutated, capability, operation),
             "expected": expected,
             "expected_class": behaviour_class(expected),
