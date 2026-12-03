@@ -85,7 +85,7 @@ def test_generated_requests_are_grammatical_english():
                       "", request.strip(), flags=re.I)
         if chatter_wrap in ("prefix", "both"):
             continue
-        assert re.match(r"(?:turn|switch|set|change|make|open|pull|launch|put|close|lock|lok|unlock|start|stop|"
+        assert re.match(r"(?:turn|switch|set|change|make|open|pull|launch|put|move|close|lock|lok|unlock|start|stop|"
                         r"run|activate|transition|bring|play|pause|unpause|hold|freeze|resume|mute|unmute|dim|"
                         r"brighten|increase|decrease|adjust|raise|lower|cancel|vacuum|clean|"
                         r"skip|go|search|add|take|press|remove|continue|"

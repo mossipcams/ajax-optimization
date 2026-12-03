@@ -312,17 +312,6 @@ CASES = [
     ),
     pytest.param(
         _scenario(
-            "Living Room",
-            [_entity("Living Room Blinds", "covers", "cover", "Living Room",
-                     device_class="blind", features=("open", "close"))],
-            "covers", "set_position", target=0,
-        ),
-        {"kind": "no_action", "response": "unsupported", "calls": [],
-         "blocker": "no position tool in Assist schema"},
-        id="capability-covers-set-position-blocked",
-    ),
-    pytest.param(
-        _scenario(
             "Kitchen",
             [
                 _entity("Kitchen Light North", "lights", "light", "Kitchen"),
@@ -486,6 +475,23 @@ CASES = [
 @pytest.mark.parametrize(("scenario", "expected"), CASES)
 def test_gold_label_matches_hand_label(scenario, expected):
     assert gold_from_scenario(scenario, random.Random(0)) == expected
+
+
+def test_covers_set_position_is_a_position_action():
+    scenario = _scenario(
+        "Living Room",
+        [_entity("Living Room Blinds", "covers", "cover", "Living Room",
+                 device_class="blind", features=("open", "close"))],
+        "covers", "set_position", target=0,
+    )
+    expected = gold_from_scenario(scenario, random.Random(0))
+    assert expected["kind"] == "action"
+    [call] = expected["calls"]
+    assert call["name"] == "HassSetPosition"
+    assert call["arguments"]["name"] == "Living Room Blinds"
+    assert set(call["arguments"]) == {"name", "position"}
+    assert isinstance(call["arguments"]["position"], int)
+    assert 0 <= call["arguments"]["position"] <= 100
 
 
 def test_person_entity_outside_exposed_domains_is_refused():

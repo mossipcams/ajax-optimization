@@ -57,7 +57,7 @@ def vary_training_utterance(text: str, rng: random.Random) -> str:
         patterns = (
             (r"turn on (.+)", ("turn on {0}", "turn {0} on", "switch {0} on", "switch on {0}")),
             (r"turn off (.+)", ("turn off {0}", "turn {0} off", "switch {0} off", "switch off {0}")),
-            (r"set (.+) brightness to (.+) percent", ("set {0} brightness to {1} percent", "dim {0} to {1} percent", "set {0} to {1} percent brightness")),
+            (r"set (.+) brightness to (.+) percent", ("set {0} brightness to {1} percent", "dim {0} to {1} percent", "set {0} to {1} percent brightness", "set {0} brightness to {1}%", "dim {0} to {1}%", "set {0} to {1}% brightness")),
             (r"set (.+) color to (.+)", ("set {0} color to {1}", "make {0} {1}", "change {0} to {1}")),
             (r"set (.+) color temperature to (\d+)(?: kelvin)?", ("set {0} color temperature to {1} kelvin", "set {0} to {1} kelvin")),
             (r"set (.+) temperature to (.+) degrees", ("set {0} temperature to {1} degrees", "set {0} to {1} degrees", "adjust {0} to {1} degrees")),
@@ -397,8 +397,8 @@ _FRACTION_WORDS: dict[int, str] = {25: "a quarter", 33: "a third", 50: "half"}
 _LEVEL_PHRASES: dict[str, dict[str, tuple[str, ...]]] = {
     "HassLightSet": {
         "word": ("set {0} brightness to {1}", "dim {0} to {1}"),
-        "down": ("dim {0} down to {1} percent", "bring {0} down to {1} percent"),
-        "up": ("bring {0} up to {1} percent", "raise {0} up to {1} percent"),
+        "down": ("dim {0} down to {1} percent", "bring {0} down to {1} percent", "dim {0} down to {1}%", "bring {0} down to {1}%", "set {0} to {1}%"),
+        "up": ("bring {0} up to {1} percent", "raise {0} up to {1} percent", "bring {0} up to {1}%", "raise {0} up to {1}%", "set {0} to {1}%"),
     },
     "HassFanSetSpeed": {
         "word": ("set {0} speed to {1}", "set {0} to {1} speed"),
@@ -632,6 +632,26 @@ def _routine_phrasing(spec: dict[str, Any], call: dict[str, Any], seed: str) -> 
 
 
 def _phrase_for_call(target: str, call: dict[str, Any], seed: str = "", provenance=None, half_durations: bool = True) -> str:
+    if call["name"] == "HassSetPosition":
+        arguments = call.get("arguments") or {}
+        position = arguments.get("position")
+        entity_name = (target or "").removeprefix("the ").strip()
+        if isinstance(position, int) and not isinstance(position, bool) and entity_name:
+            rng = random.Random(zlib.crc32(f"position:{seed}".encode()))
+            if position == 50:
+                return rng.choice((
+                    f"set {entity_name} halfway",
+                    f"move {entity_name} halfway",
+                    f"open {entity_name} halfway",
+                ))
+            return rng.choice((
+                f"set {entity_name} to {position} percent",
+                f"set {entity_name} to {position}%",
+                f"move {entity_name} to {position}%",
+                f"move {entity_name} to {position} percent",
+                f"open {entity_name} to {position}%",
+                f"close {entity_name} to {position} percent",
+            ))
     if call["name"] == "HassVacuumStart" and target:
         rng = random.Random(zlib.crc32(f"vacuum:{seed}".encode()))
         if rng.random() < 0.6:
@@ -702,7 +722,8 @@ def _phrase_for_call(target: str, call: dict[str, Any], seed: str = "", provenan
     if name == "HassLightSet":
         settings = []
         if "brightness" in arguments:
-            settings.append(f"brightness to {arguments['brightness']} percent")
+            pct = f"{arguments['brightness']}%" if zlib.crc32(f"brightness-pct:{seed}".encode()) % 2 == 0 else f"{arguments['brightness']} percent"
+            settings.append(f"brightness to {pct}")
         if "color" in arguments:
             settings.append(f"color to {arguments['color']}")
         if "temperature" in arguments:

@@ -26,11 +26,13 @@ def test_v2_fixture_matches_locked_artifact() -> None:
     assert fixture["tool_catalog_by_device_type"] == locked["tool_catalog_by_device_type"]
 
 
-def test_v2_flat_tools_match_v1_contract() -> None:
+def test_v2_flat_tools_are_v1_plus_set_position() -> None:
     v1 = load_v1_schema()
     v2 = load_v2_schema()
-    assert v1["schema_fingerprint"] == v2["schema_fingerprint"]
-    assert v1["tools"] == v2["tools"]
+    set_position = [tool for tool in v2["tools"] if tool["function"]["name"] == "HassSetPosition"]
+    assert len(set_position) == 1
+    assert v2["tools"] == sorted([*v1["tools"], *set_position], key=lambda tool: tool["function"]["name"])
+    assert v1["schema_fingerprint"] != v2["schema_fingerprint"]
 
 
 def test_v2_catalog_groups_match_device_type_tiers() -> None:

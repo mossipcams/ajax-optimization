@@ -20,6 +20,7 @@ from generators.capability_registry import (
     trainable_operations,
 )
 from generators.gold import gold_from_scenario, target_names_from_expected
+from generators.correction import entity_name_contains_area
 from generators.tools import namespaced_tool_name
 from generators.planning import GENERIC_CONTRAST_RATE
 from generators.utterances import _plural
@@ -460,6 +461,10 @@ def build_scenario(
             home["entities"].append(injected)
             cap_entities = [injected]
     remove_canonical_alias_collisions(home["entities"])
+    if family == "correction":
+        non_area = [entity for entity in cap_entities if not entity_name_contains_area(entity)]
+        if non_area:
+            cap_entities = non_area
     if robustness == "alias_distractor":
         usable = [entity for entity in cap_entities if _usable_aliases(entity, home)]
         if usable:
@@ -500,7 +505,7 @@ def build_scenario(
         },
     }
     if generic is not None:
-        scenario["spoken_targets"] = {target_entity["name"]: generic[1]}
+        scenario["spoken_targets"] = {generic[0]["name"]: generic[1]}
     if robustness == "exclusion" and len(cap_entities) >= 2:
         in_area = [e for e in cap_entities if e["area"] == home["sayso_entity_area"]]
         if len(in_area) >= 3 and rng.random() < 0.6:

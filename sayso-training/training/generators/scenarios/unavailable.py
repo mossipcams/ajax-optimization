@@ -20,9 +20,6 @@ _UNAVAILABLE_REQUESTS: dict[tuple[str, str], str | tuple[str, ...]] = {
     ("lawn_mowers", "control"): "start mowing the lawn with {name}",
     ("todo_lists", "control"): "add milk to {name}",
     ("buttons", "control"): "press {name}",
-    ("covers", "set_position"): (
-        "set {name} to 40 percent open", "set {name} halfway", "set {name} to 30 percent",
-    ),
     ("media_players", "navigate"): ("go home on {name}", "press back on {name}"),
     ("media_players", "launch_app"): (
         "open Netflix on {name}", "open YouTube on {name}",

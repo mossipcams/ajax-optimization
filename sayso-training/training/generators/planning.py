@@ -103,7 +103,6 @@ SUBSTITUTION_PRONE_SHARE = 0.5
 BLOCKED_REQUEST_OPERATIONS = (
     ("media_players", "navigate"),
     ("media_players", "launch_app"),
-    ("covers", "set_position"),
 )
 BLOCKED_REQUEST_SHARE = 0.12
 

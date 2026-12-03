@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import random
+import zlib
 from functools import lru_cache
 from typing import Any
 
@@ -60,8 +61,9 @@ _TEMPLATES: dict[str, tuple[str, ...]] = {
         "turn the {alias} off",
     ),
     "set_brightness": (
-        "dim the {alias} to {pct} percent",
-        "set the {alias} in the {room} to {pct} percent",
+        "dim the {alias} to {pct}",
+        "set the {alias} in the {room} to {pct}",
+        "set the {alias} to {pct}",
         "make the {alias} a little brighter",
         "make the {alias} in the {room} a little dimmer",
         "brighten the {alias} in the {room}",
@@ -187,8 +189,10 @@ def _light_spec(rng: random.Random, index: int, home: dict[str, Any], evals: fro
     home["size"] = len(home["entities"])
     operation = rng.choice(tuple(_TEMPLATES))
     template = rng.choice(_TEMPLATES[operation])
+    pct = rng.choice(_PERCENTS)
+    pct = f"{pct}%" if zlib.crc32(f"shared-brightness-pct:{index}".encode()) % 2 == 0 else f"{pct} percent"
     utterance = template.format(
-        alias=alias, room=area.casefold(), pct=rng.choice(_PERCENTS), kelvin=rng.choice(_KELVIN),
+        alias=alias, room=area.casefold(), pct=pct, kelvin=rng.choice(_KELVIN),
     )
     candidates = list(names)
     rng.shuffle(candidates)
@@ -239,8 +243,10 @@ def _generic_phrase_spec(rng: random.Random, index: int, home: dict[str, Any], e
     rng.shuffle(candidates)
     operation = rng.choice(_GENERIC_OPERATIONS[capability])
     template = rng.choice(_TEMPLATES[operation])
+    pct = rng.choice(_PERCENTS)
+    pct = f"{pct}%" if zlib.crc32(f"shared-brightness-pct:{index}".encode()) % 2 == 0 else f"{pct} percent"
     utterance = template.format(
-        alias=tail.casefold(), room=area.casefold(), pct=rng.choice(_PERCENTS), kelvin=rng.choice(_KELVIN),
+        alias=tail.casefold(), room=area.casefold(), pct=pct, kelvin=rng.choice(_KELVIN),
     )
     return _spec(index, home, candidates, utterance, tail.casefold(), capability, operation,
                  id_prefix="generic_phrase")

@@ -22,7 +22,7 @@ LOCKED_ARTIFACT = ROOT.parent / "schemas" / "sayso-tool-schema-v1.json"
 
 
 def test_allowed_tools_match_locked_v1_names() -> None:
-    assert ALLOWED_HASS_TOOLS == v1_tool_names()
+    assert ALLOWED_HASS_TOOLS == v1_tool_names() | {"HassSetPosition"}
     assert "HassClimateSetTemperature" in ALLOWED_HASS_TOOLS
     assert "HassMediaPause" in ALLOWED_HASS_TOOLS
     assert "HassStartTimer" in ALLOWED_HASS_TOOLS
