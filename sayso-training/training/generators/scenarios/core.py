@@ -19,11 +19,11 @@ from generators.capability_registry import (
     required_features,
     trainable_operations,
 )
-from generators.gold import gold_from_scenario, target_names_from_expected
+from generators.gold import gold_from_scenario, names_of, target_names_from_expected
 from generators.correction import entity_name_contains_area
 from generators.tools import namespaced_tool_name
 from generators.planning import GENERIC_CONTRAST_RATE
-from generators.utterances import _plural, generic_wording_is_unique
+from generators.utterances import _plural, generic_wording_is_unique, names_other_device
 from generators.homes import (
     _ENTITY_TEMPLATES,
     _random_entity_name,
@@ -31,6 +31,7 @@ from generators.homes import (
     entities_of_capability,
     generate_home,
     make_entity,
+    _reserved_names,
     remove_canonical_alias_collisions,
     suffix_alias,
     suffix_collides,
@@ -351,6 +352,52 @@ def _generic_contrast_target(
     return target, phrase
 
 
+SWITCH_SPOKEN_AS_LIGHT_NAMES = (
+    "Christmas star",
+    "Garland",
+    "Marquee sign",
+    "Porch lantern",
+    "Window candle",
+    "Fairy string",
+)
+
+
+def _switch_spoken_as_light(
+    home: dict[str, Any],
+    cap_entities: list[dict[str, Any]],
+    index: int,
+    seed: int,
+) -> tuple[dict[str, Any], str] | None:
+    rng = random.Random(zlib.crc32(f"switch-spoken-as-light:{index}:{seed}".encode()))
+    area = home["sayso_entity_area"]
+    taken_slugs = {e["entity_id"].split(".", 1)[1] for e in home["entities"]}
+    taken_names = {name.casefold() for entity in home["entities"] for name in names_of(entity)}
+    reserved = _reserved_names()
+    names = list(SWITCH_SPOKEN_AS_LIGHT_NAMES)
+    rng.shuffle(names)
+    for name in names:
+        lowered = name.casefold()
+        if lowered in reserved or lowered in taken_names or _slug(name) in taken_slugs:
+            continue
+        if is_satellite_name(name):
+            continue
+        phrases = (f"the {name} light", f"{name} light", f"the {name} lights", f"{name} lights")
+        if any(names_other_device(home["entities"], {"name": name}, phrase) for phrase in phrases):
+            continue
+        entity = make_entity(
+            name=name,
+            capability="switches",
+            area=area,
+            floor=home_areas(home)[1].get(area, "Main Floor"),
+            rng=rng,
+            features=_ENTITY_TEMPLATES["switches"][2],
+        )
+        home["entities"].append(entity)
+        cap_entities.append(entity)
+        return entity, rng.choice(phrases)
+    return None
+
+
 def pick_target(
     cap_entities: list[dict[str, Any]], index: int, usage: Counter[str] | None
 ) -> dict[str, Any]:
@@ -387,6 +434,7 @@ def build_scenario(
     request_intent: dict[str, Any] | None = None,
     family: str | None = None,
     bare_name_rate: float = 0.0,
+    switch_spoken_as_light_rate: float = 0.0,
 ) -> dict[str, Any]:
     rng = random.Random(
         (seed << 20)
@@ -428,6 +476,20 @@ def build_scenario(
         scenario["semantic_id"] = semantic_id(scenario)
         scenario["tier"] = 0
         return scenario
+    spoken_steer = False
+    if (
+        switch_spoken_as_light_rate
+        and generated_home
+        and robustness == "ordinary"
+        and targeting == "individual"
+        and family in {None, "ordinary"}
+    ):
+        steer_rng = random.Random(zlib.crc32(f"switch-spoken-as-light:{index}:{seed}".encode()))
+        if steer_rng.random() < switch_spoken_as_light_rate:
+            capability = "switches"
+            if operation not in {"turn_on", "turn_off"}:
+                operation = "turn_on" if steer_rng.random() < 0.5 else "turn_off"
+            spoken_steer = True
     removed_tools: list[str] = []
     if family in _FAMILY_GRAPH_CONSTRAINTS:
         targeting, robustness, request_intent, removed_tools = configure_family_scenario(
@@ -479,8 +541,13 @@ def build_scenario(
     generic = None
     if generated_home and robustness == "ordinary" and family in {None, "ordinary"} and cap_entities:
         generic = _generic_contrast_target(home, cap_entities, capability, operation, index, seed)
+    spoken_as_light = None
+    if spoken_steer and generic is None:
+        spoken_as_light = _switch_spoken_as_light(home, cap_entities, index, seed)
     if generic is not None:
         target_entity = generic[0]
+    elif spoken_as_light is not None:
+        target_entity = spoken_as_light[0]
     else:
         target_entity = pick_target(cap_entities, index, target_usage) if cap_entities else None
     scenario: dict[str, Any] = {
@@ -513,6 +580,8 @@ def build_scenario(
     }
     if generic is not None:
         scenario["spoken_targets"] = {generic[0]["name"]: generic[1]}
+    if spoken_as_light is not None:
+        scenario["spoken_targets"] = {spoken_as_light[0]["name"]: spoken_as_light[1]}
     if robustness == "exclusion" and len(cap_entities) >= 2:
         in_area = [e for e in cap_entities if e["area"] == home["sayso_entity_area"]]
         if len(in_area) >= 3 and rng.random() < 0.6:
