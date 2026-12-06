@@ -436,6 +436,8 @@ _VACUUM_RETURN_TO_BASE = (
 
 _VACUUM_CLEAN_AREA = (
     "clean the {area} with {0}", "tell {0} to vacuum the {area}", "tell {0} to clean the {area}",
+    "have {0} clean the {area}", "have {0} vacuum the {area}", "get {0} to clean the {area}",
+    "send {0} to clean the {area}", "make {0} vacuum the {area}", "have {0} go clean the {area}",
 )
 
 _ROUTINE_ACTIONS = ("run my {0} routine", "start the {0} routine", "run the routine called {0}", "go ahead and kick off {0}", "turn on my {0} routine")

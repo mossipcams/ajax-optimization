@@ -45,7 +45,7 @@
       'vacuum__HassVacuumReturnToBase': 1,
       'vacuum__HassVacuumStart': 2,
     }),
-    'dataset_hash': 'edb33bf278948ff5131481c15d6476d88f038fbf17e17f0d84a82051f998d7cc',
+    'dataset_hash': '10697b1c02b4f9cd7c3885dcc69a85d0e46c59e655fb7ee8f83abb0a769222f8',
     'rejection_reasons': dict({
       'clarify_target_named': 3,
       'entity_lacks_capability': 7,
