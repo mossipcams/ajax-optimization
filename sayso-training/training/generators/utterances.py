@@ -179,16 +179,27 @@ def apply_generic_wording(spec: dict[str, Any]) -> dict[str, Any]:
     by_name = {entity["name"]: entity for entity in home_entities}
     default_noun = _ENTITY_TEMPLATES[capability][0].lower()
     single_target = (spec.get("expected") or {}).get("kind") != "no_action"
+    intent_name = (spec.get("request_intent") or {}).get("name")
     spoken = {}
     for name in spec["target_names"]:
         entity = by_name.get(name) or {}
         device_class = entity.get("device_class")
-        noun = (spec.get("request_intent") or {}).get("name") or (
+        generic_noun = (
             device_class if capability == "media_players" and device_class else default_noun
         )
-        phrase = f"the {area} {noun}"
-        if not single_target or (entity and generic_wording_is_unique(home_entities, entity, area, noun, phrase)):
-            spoken[name] = phrase
+        if not single_target:
+            spoken[name] = f"the {area} {intent_name or generic_noun}"
+            continue
+        if not entity:
+            continue
+        generic_phrase = f"the {area} {generic_noun}"
+        if generic_wording_is_unique(home_entities, entity, area, generic_noun, generic_phrase):
+            spoken[name] = generic_phrase
+            continue
+        if intent_name:
+            specific_phrase = f"the {area} {intent_name}"
+            if generic_wording_is_unique(home_entities, entity, area, intent_name, specific_phrase):
+                spoken[name] = specific_phrase
     spec["spoken_targets"] = spoken
     return spec
 

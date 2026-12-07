@@ -27,7 +27,7 @@ def _pendant_scenario() -> dict:
         },
         "home": {
             "sayso_entity_area": "Hallway",
-            "entities": [_entity(PENDANT, "lights", area="Hallway")],
+            "entities": [_entity(PENDANT, "lights", area="Hallway"), _entity("Hallway Ceiling Light", "lights", area="Hallway")],
         },
     }
 
