@@ -1,0 +1,25 @@
+{
+  "permissions": {
+    "deny": [
+      "Agent",
+      "Bash(git push --force*)",
+      "Bash(git push -f*)",
+      "Bash(git push --force-with-lease*)",
+      "Bash(git push * --force*)",
+      "Bash(git push * -f*)"
+    ],
+    "ask": [
+      "Bash(git rebase*)",
+      "Bash(git merge)",
+      "Bash(git merge *)",
+      "Bash(git switch*)",
+      "Bash(git checkout -b*)",
+      "Bash(gh pr merge*)",
+      "Bash(ssh * reboot*)",
+      "Bash(ssh * shutdown*)",
+      "Bash(ssh * qm reset*)",
+      "Bash(ssh * qm stop*)",
+      "Bash(ssh * qm reboot*)"
+    ]
+  }
+}

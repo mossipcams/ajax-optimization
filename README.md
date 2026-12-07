@@ -1,11 +1,11 @@
 # Ajax Optimization
 
 llama.cpp serving configuration, Vulkan kernel changes and benchmarks for running
-Swift-1.5 Qwen3.8-27B Q4_K_M + MTP draft + ngram-mod on a single AMD RX 7900 XTX (RADV, Vulkan).
+Qwen4-35B-A3B UD-IQ4_XS with embedded MTP on a single AMD RX 7900 XTX (RADV, Vulkan).
 The repository also hosts [SaySo training and wake tooling](sayso-training/README.md).
 
-Serving-only goal and constraints: maximum decode tok/s inside a fixed layout — 1 slot with the full 163840 context, q8_0 KV,
-all layers on GPU. No CPU or RAM offload, and no host-side work added.
+Serving-only goal and constraints: maximum decode tok/s inside a fixed layout — 2 slots sharing a unified 196608 context, q8_0 KV,
+all layers on GPU. No CPU or RAM offload, except the n-gram table and prompt cache in host RAM (approved exception); no host-side work added.
 
 ## Layout
 
@@ -23,6 +23,13 @@ Initialize the shared SaySo checkout with
 `git submodule update --init sayso-training/vendor/SaySo`.
 The imported `sayso-training/scripts/llm-host/llama-compose.yml` overlaps
 `compose/llama-compose.yml`; these configurations have not been merged.
+
+## Repository checks
+
+Run `pre-commit install` once per clone. The hooks in `.pre-commit-config.yaml`
+run `checks/no_comments.py` (pre-commit), `checks/attribution.py` (commit-msg),
+gitleaks, and `check-added-large-files` (1 MB limit). `.github/workflows/agent-contract.yml`
+reruns them on PRs. Tests for the checks live in `checks/test_checks.py`.
 
 ## Reproduce the kernel change
 
