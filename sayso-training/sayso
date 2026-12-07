@@ -136,6 +136,10 @@ def train_recipe(name: str) -> list[str]:
             "--accum", str(profile["accum"]), *profile["extra_args"]]
 
 
+def train_seed_args(seed: int | None) -> list[str]:
+    return ["--seed", str(seed)] if seed is not None else []
+
+
 def record_profile(record: dict) -> str:
     return record.get("canary_profile") or DEFAULT_MODEL
 
@@ -487,7 +491,8 @@ def cmd_canary(args: argparse.Namespace) -> None:
     else:
         try:
             run([GPU_LOCK, "train", "lfm", TRAINER_PYTHON, f"{HOST_TRAINING}/training/scripts/sayso_trainer.py",
-                 "--data", data, *eval_data_args(record), "--canary", "--out", out, *recipe])
+                 "--data", data, *eval_data_args(record), "--canary", "--out", out, *recipe,
+                 *train_seed_args(getattr(args, "train_seed", None))])
         finally:
             settle_gpu()
     passed, metrics = eval_checkpoint(checkpoint, f"{run_id}-canary-eval", "smoke", "canary")
@@ -555,6 +560,7 @@ def cmd_train(args: argparse.Namespace) -> None:
         raise SystemExit("Full training blocked: promoted dataset changed after promotion")
     profile = getattr(args, "model", DEFAULT_MODEL)
     recipe = train_recipe(profile)
+    train_seed = getattr(args, "train_seed", None)
     if profile != record_profile(promotion):
         raise SystemExit(f"Full training blocked: --model {profile} does not match the promoted canary profile "
                          f"{record_profile(promotion)}")
@@ -573,6 +579,7 @@ def cmd_train(args: argparse.Namespace) -> None:
                 "dataset_sha256": record["dataset_sha256"], "rendered_sha256": promotion["rendered_sha256"],
                 "generation_git_commit": record["git_commit"], "config": record["config"], **pins,
                 "profile": profile, "recipe": recipe,
+                **({"train_seed": train_seed} if train_seed is not None else {}),
                 "output": f"{HOST}/lfm/runs/sayso-promotion/{train_id}-full",
                 "started_at": datetime.now(timezone.utc).isoformat(), "trained": False}
     save_training(training)
@@ -583,7 +590,8 @@ def cmd_train(args: argparse.Namespace) -> None:
     try:
         run([GPU_LOCK, "train", "lfm", TRAINER_PYTHON, f"{HOST_TRAINING}/training/scripts/sayso_trainer.py",
              "--data", data, *eval_data_args(record), "--out", training["output"],
-             "--promotion-record", f"{HOST_TRAINING}/training/runs/promotion/promoted_dataset.json", *recipe])
+             "--promotion-record", f"{HOST_TRAINING}/training/runs/promotion/promoted_dataset.json", *recipe,
+             *train_seed_args(train_seed)])
     except BaseException:
         gpu("serve")
         raise
@@ -731,7 +739,7 @@ def promote_dataset_stage(state: dict) -> None:
 
 
 def train_stage(state: dict) -> None:
-    cmd_train(argparse.Namespace(model=state["model"], chained=True))
+    cmd_train(argparse.Namespace(model=state["model"], chained=True, train_seed=state.get("train_seed")))
     state["train_id"] = load(STATE / "latest_train.json")["train_id"]
 
 
@@ -764,7 +772,8 @@ def stage_plan() -> list[tuple[str, object]]:
         ("generate", lambda state: cmd_generate(argparse.Namespace(config=state["config"],
                                                                    accept_drift=state["accept_drift"]))),
         ("validate", lambda state: cmd_validate(argparse.Namespace())),
-        ("canary", lambda state: cmd_canary(argparse.Namespace(model=state["model"], reuse_checkpoint=False))),
+        ("canary", lambda state: cmd_canary(argparse.Namespace(model=state["model"], reuse_checkpoint=False,
+                                                               train_seed=state.get("train_seed")))),
         ("promote-dataset", promote_dataset_stage),
         ("train", train_stage),
         ("select", lambda state: cmd_select(argparse.Namespace(train_id=state["train_id"]))),
@@ -806,7 +815,8 @@ def new_run(args: argparse.Namespace) -> dict:
         raise SystemExit(f"Run {previous['run_key']} is unfinished at stage {previous['stage']}; "
                          "continue it with ./sayso run --resume")
     state = {"run_key": new_id(), "model": args.model, "hypothesis": hypothesis, "config": args.config,
-             "accept_drift": args.accept_drift, "stage": None, "stages_done": [], "dataset_run_id": None,
+             "accept_drift": args.accept_drift, "train_seed": getattr(args, "train_seed", None),
+             "stage": None, "stages_done": [], "dataset_run_id": None,
              "train_id": None, "verdict": None, "failure": None, "started_at": utc_now().isoformat()}
     save_run(state)
     return state
@@ -881,6 +891,9 @@ def main() -> int:
         if name == "canary":
             command.add_argument("--reuse-checkpoint", action="store_true",
                                  help="skip canary training and evaluate the existing checkpoint")
+        if name == "train":
+            command.add_argument("--train-seed", type=int,
+                                 help="seed for training; default: the trainer's built-in seed")
         if name == "promote-model":
             command.add_argument("--manual-override", action="store_true",
                                  help="promote an evaluated model whose final gates failed")
@@ -891,6 +904,8 @@ def main() -> int:
     run_parser.add_argument("--config", default=GENERATION_CONFIG, help="generation recipe path")
     run_parser.add_argument("--accept-drift", metavar="REASON", help="accept golden drift with an audit reason")
     run_parser.add_argument("--resume", action="store_true", help="continue the unfinished run in run.json")
+    run_parser.add_argument("--train-seed", type=int,
+                            help="seed for canary and full training; default: the trainer's built-in seed")
     status_parser = sub.add_parser("status")
     status_parser.add_argument("--json", action="store_true", help="print one compact JSON object")
     args = parser.parse_args()
