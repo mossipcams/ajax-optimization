@@ -826,3 +826,27 @@ The 350M v18 run went from 15.6 to 12.5 s/step (batch 1 x accum 32).
   0.05; 68 TV-dialogue junk lines.
 - **Dropped:** alias op coverage beyond on/off was attempted and dropped — the
   alias path does not support non-on/off ops without a larger change.
+
+## home-llm retrain: SaySo-LFM-v18-homellm — 2026-12-08
+
+The v18 champion was retrained on the acon96/home-llm prompt format (harness in
+`scripts/homellm_eval.py`, pinned to home-llm commit
+`83531a95fc4beecec9c38c996a9b033426691802`, `home-functiongemma` preset). Training
+views were exported with `training/scripts/export_llamafactory_view.py --config
+training/configs/render_homellm_v18.yaml` (`prompt_format: homellm`), using the
+champion v18 recipe with `--merge-views --accum 18 --cutoff 8320`; one home-llm row
+is 8250 tokens, so the cutoff must cover the longest row. One training seed per
+format.
+
+Artifact: `/srv/llm/lfm/runs/sayso-promotion/SaySo-LFM-v18-homellm-350M-Q4_K_M.gguf`
+(run dir `v350m-v18-homellm-merged-full`).
+
+Results on the 530-case promotion suite, SaySo scorer, Q4_K_M on llama.cpp b13024
+Vulkan. Home-llm harness at temp 0.1: Home-FunctionGemma-270m Q8_0 66/530; SaySo
+LFM v18 untrained on the format 104/530; v18 retrained on the home-llm format
+424/530. Matched at temp 0: the native v18 champion on its own SaySo prompt
+(`evals.cli` endpoint) 394/530 vs the home-llm retrain 423/530 (57 wins, 28
+losses); scorer flags and tool-contract checks decide no case in either run.
+Mapping plain tool names for native (as the harness does) gives 401 (+7, all script
+calls); excluding script and unavailable cases gives 385 vs 404. The home-llm
+format has no satellite area: 8 wrong_target_area flags vs 0 for native.
