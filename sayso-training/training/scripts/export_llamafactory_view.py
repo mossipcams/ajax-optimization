@@ -17,12 +17,17 @@ from adapters.lfm import (
     expand_canonical_row_to_views,
 )
 
+from homellm_format import homellm_training_row
+
+PROMPT_FORMATS = (None, "homellm")
+
 
 def export_canonical_jsonl(
     input_path: Path,
     output_path: Path,
     *,
     model_name: str,
+    prompt_format: str | None = None,
 ) -> int:
     output_path.parent.mkdir(parents=True, exist_ok=True)
     view_count = 0
@@ -34,6 +39,8 @@ def export_canonical_jsonl(
             if not line:
                 continue
             row = json.loads(line)
+            if prompt_format == "homellm":
+                row = homellm_training_row(row)
             views = expand_canonical_row_to_views(
                 row,
                 model_name=model_name,
@@ -70,9 +77,23 @@ def main() -> int:
         default=default_chat_template_model(),
         help="Tokenizer/chat-template source (default: local artifact or HF Base id)",
     )
+    parser.add_argument(
+        "--config",
+        type=Path,
+        default=None,
+        help="Render config YAML; prompt_format: homellm renders home-llm-format training views",
+    )
     args = parser.parse_args()
 
-    views = export_canonical_jsonl(args.input, args.output, model_name=args.model)
+    prompt_format = None
+    if args.config is not None:
+        import yaml
+
+        prompt_format = (yaml.safe_load(args.config.read_text(encoding="utf-8")) or {}).get("prompt_format")
+        if prompt_format not in PROMPT_FORMATS:
+            raise ValueError(f"unsupported prompt_format: {prompt_format!r}")
+
+    views = export_canonical_jsonl(args.input, args.output, model_name=args.model, prompt_format=prompt_format)
     print(f"Wrote {views} rendered views -> {args.output}")
 
     if args.dataset_info_out is not None:
