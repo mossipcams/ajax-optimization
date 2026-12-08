@@ -137,6 +137,7 @@ def test_row_without_area_context_block_raises() -> None:
         compact_training_row(row)
 
 
+@pytest.mark.slow
 def test_export_cli_writes_compact_views(tmp_path: Path) -> None:
     row = json.loads(SMOKE_CANONICAL.read_text(encoding="utf-8").splitlines()[0])
     system = row["messages"][0]["content"]

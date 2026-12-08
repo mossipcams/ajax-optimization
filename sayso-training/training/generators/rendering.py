@@ -193,17 +193,11 @@ def _production_metadata(spec: dict[str, Any], offered: list[dict[str, Any]], ut
 
 
 def ha_brightness_pct(brightness: int) -> int:
-    """HA's light `brightness_pct`: rounded percent, but at least 1 for any lit light."""
     percent = round(brightness / 255 * 100)
     return max(percent, 1) if brightness > 0 else percent
 
 
 def _live_attributes(attributes: dict[str, Any]) -> dict[str, Any]:
-    """Shape entity attributes as HA's LLM live context renders them.
-
-    Integer attributes are stringified, `brightness_pct` is derived from `brightness`, and
-    `volume_level` stays a float.
-    """
     shaped = dict(attributes)
     if "brightness" in shaped:
         brightness = int(shaped["brightness"])
@@ -257,7 +251,6 @@ def _live_context_entries(spec: dict[str, Any], call: dict[str, Any]) -> list[di
 
 
 def _intent_success(spec: dict[str, Any], call: dict[str, Any]) -> list[dict[str, Any]]:
-    """One entry per targeted home entity. Timers and other non-entity names produce none."""
     arguments = call.get("arguments") or {}
     target = arguments.get("name")
     entity = _home_entities_by_name(spec).get(target) if target else None
@@ -570,7 +563,6 @@ def _turn_messages(
     *,
     train_on_turn: bool,
 ) -> list[dict[str, Any]]:
-    """One user request, its tool call, and the tool result; only the call may be trained."""
     call_id = _call_id(candidate_id, number, call)
     return [
         {"role": "user", "content": utterance, "train_on_turn": False},
@@ -826,7 +818,6 @@ def _render_conditional(spec: dict[str, Any]) -> dict[str, Any]:
     elif variant == "condition_fails":
         if calls:
             raise ValueError("conditional_no_action_has_calls")
-        # No tool call is made, so the user turn is the only message before the spoken answer.
         messages.append({"role": "user", "content": utterance.strip(), "train_on_turn": False})
         messages.append({"role": "assistant", "content": f"{name} is already {context['state']}.", "train_on_turn": True})
     else:

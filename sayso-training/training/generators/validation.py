@@ -111,7 +111,6 @@ def _can_perform(entity: dict[str, Any], capability: str | None, operation: str 
 
 
 def _longer_suffix_selects(names: list[str], text: str) -> bool:
-    """True when exactly one name has a 3+ word suffix appearing in the text, selecting it."""
     matching = 0
     for name in names:
         words = name.split()
@@ -164,12 +163,6 @@ def _generic_phrase_ambiguity(
 
 
 def shared_alias_action_conflict(spec: dict[str, Any]) -> bool:
-    """True when an action utterance says a shared alias without naming every sharer.
-
-    Aliases resolve home-wide, so a shared alias flags whenever a same-area sharer is not targeted
-    by name or by an area-wide call. A multi-word name tail ending several same-area entity names
-    is scoped by _generic_phrase_ambiguity to the areas the calls act on.
-    """
     if (spec.get("expected") or {}).get("kind") != "action":
         return False
     text = (spec.get("utterance") or "").casefold()
@@ -567,7 +560,6 @@ def validate_serialized_row(
     return validate_token_budget(row, token_budget, tokenizer_model=tokenizer_model)
 
 
-# Row-level checks for counterfactual groups (plan Step 5).
 
 DEFAULT_JACCARD_THRESHOLD = 0.8
 _BARE_TOOL = {namespaced_tool_name(tool): tool for tool in HA_TOOL_NAMESPACES}
@@ -600,7 +592,6 @@ def _parsed_arguments(raw: Any) -> dict[str, Any] | None:
 
 @lru_cache(maxsize=512)
 def _static_entities(system_prompt: str) -> tuple[dict[str, Any], ...]:
-    """Entities listed in the static context: names (aliases included), domain, areas."""
     _, header, rest = system_prompt.partition(STATIC_CONTEXT_HEADER)
     if not header:
         return _compact_entities(system_prompt)
@@ -686,7 +677,6 @@ def validate_emitted_row(row: dict[str, Any]) -> str | None:
 
 @lru_cache(maxsize=None)
 def _domain_supports(domain: str, tool: str) -> bool | None:
-    """True/False when the domain has registry capabilities; None when it has none (not judged)."""
     caps = [cap for cap in CAPABILITIES.values() if cap.domain == domain]
     if not caps:
         return None
@@ -698,12 +688,6 @@ def _domain_supports(domain: str, tool: str) -> bool | None:
 
 
 def check_unsupported_calls(row: dict[str, Any], *, home: dict[str, Any] | None = None) -> str | None:
-    """Reason the row's assistant tool calls are not servable, or None.
-
-    The row carries no entity features, so support is judged per domain unless
-    `home` is given; with `home`, a named entity found there is checked with
-    `_entity_can_run` (features included).
-    """
     schemas = _offered_schemas(row)
     domains_by_name: dict[str, set] = defaultdict(set)
     for entity in _static_entities(_system_prompt(row)):
@@ -1377,7 +1361,6 @@ def _command(row: dict[str, Any]) -> str:
 
 
 def check_label_conflicts(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Groups that share a normalized command and model-visible context but disagree on the label."""
     groups: dict[tuple[str, str], dict[str, list[int]]] = defaultdict(lambda: defaultdict(list))
     for index, row in enumerate(rows):
         groups[(_command(row), _context_hash(row))][_label(row)].append(index)
@@ -1404,8 +1387,6 @@ def _eval_index() -> dict[str, Any]:
 
 
 def _jaccard_overlap(tokens: frozenset[str], index: dict[str, Any], threshold: float) -> bool:
-    # Prefix filter: a pair with Jaccard >= t shares a token among the first
-    # |U| - ceil(t|U|) + 1 tokens of U, ordered rarest-first in the eval set.
     ordered = sorted(tokens, key=lambda token: (index["df"].get(token, 0), token))
     prefix = len(ordered) - math.ceil(threshold * len(ordered)) + 1
     candidates: set[int] = set()
@@ -1423,12 +1404,6 @@ def check_fuzzy_eval_overlap(
     context: str = "",
     threshold: float = DEFAULT_JACCARD_THRESHOLD,
 ) -> bool:
-    """Eval leakage: the utterance matches an eval prompt after normalization, or has token-set Jaccard >= threshold with one.
-
-    `context` (the row's system prompt) is accepted for existing callers but not used for
-    rejection. Masking entity names by context made generic shapes such as "turn off the <E>"
-    match eval templates and rejected ordinary commands.
-    """
     tokens = frozenset(_normalize_prompt(utterance).split())
     if not tokens:
         return False
