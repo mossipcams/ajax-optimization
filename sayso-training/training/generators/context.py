@@ -15,6 +15,7 @@ from training_paths import configure
 configure()
 
 from sayso_contract import area_context as _area_context
+from sayso_contract import compact_prompt
 
 AreaContext = _area_context.AreaContext
 build_area_context = _area_context.build_area_context
@@ -52,6 +53,11 @@ DEVICE_CONTROL_TOOL_USAGE_PROMPT = (
 )
 
 OVERVIEW_EXCLUDED_DOMAINS = frozenset({"calendar", "script"})
+
+PROMPT_FORMATS = ("sayso", "compact")
+COMPACT_CONTRACT = "compact_v1"
+PRODUCTION_CONTRACT = "production_v3"
+_prompt_format = "sayso"
 
 
 def _dump(data: list[dict[str, Any]]) -> str:
@@ -122,4 +128,68 @@ def serialize_context(home: dict[str, Any], utterance: str = "") -> str:
 
 
 def system_prompt(home: dict[str, Any], utterance: str = "") -> str:
+    if _prompt_format == "compact":
+        return compact_system_prompt(home, utterance)
     return serialize_context(home, utterance)
+
+
+def set_prompt_format(value: str) -> None:
+    global _prompt_format
+    if value not in PROMPT_FORMATS:
+        raise ValueError(f"prompt_format must be one of {PROMPT_FORMATS}, got {value!r}")
+    _prompt_format = value
+
+
+def prompt_format() -> str:
+    return _prompt_format
+
+
+def prompt_contract() -> str:
+    return COMPACT_CONTRACT if _prompt_format == "compact" else PRODUCTION_CONTRACT
+
+
+def compact_devices(home: dict[str, Any]) -> list[dict[str, Any]]:
+    devices = []
+    for entity in [*home.get("entities", []), *(home.get("context_entities") or [])]:
+        if entity["domain"] in OVERVIEW_EXCLUDED_DOMAINS:
+            continue
+        area = entity.get("area")
+        devices.append(
+            {
+                "name": entity["name"],
+                "aliases": entity.get("aliases") or [],
+                "domain": entity["domain"],
+                "area": area if area and area != "Unassigned" else None,
+            }
+        )
+    return devices
+
+
+def compact_system_prompt(home: dict[str, Any], utterance: str = "") -> str:
+    return compact_prompt.render_system_prompt(
+        compact_devices(home),
+        _area_context.render_area_context(area_context_for(home, utterance)),
+    )
+
+
+def emit_compact_row(row: dict[str, Any]) -> dict[str, Any]:
+    tools = row.get("tools") or []
+    messages = []
+    for message in row.get("messages") or []:
+        message = dict(message)
+        calls = message.get("tool_calls")
+        if calls:
+            message["tool_calls"] = [
+                {
+                    **call,
+                    "function": {
+                        **call["function"],
+                        "name": compact_prompt.plain_name(call["function"]["name"]),
+                    },
+                }
+                for call in calls
+            ]
+        if message.get("role") == "tool" and isinstance(message.get("content"), str):
+            message["content"] = compact_prompt.strip_tool_namespaces(message["content"], tools)
+        messages.append(message)
+    return {**row, "messages": messages, "tools": compact_prompt.plain_tool_specs(tools)}

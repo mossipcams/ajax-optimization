@@ -907,9 +907,21 @@ def run_build(config: GeneratorConfig) -> dict[str, Any]:
     tmp = Path(tempfile.mkdtemp(prefix="sayso_gen_"))
     try:
         result = run_generation(config)
+        rows = result["rows"]
+        if config.prompt_format == "compact":
+            from generators.context import emit_compact_row
+            from generators.manifest import dataset_hash
+            from generators.validation import validate_emitted_row
+
+            rows = [emit_compact_row(row) for row in rows]
+            for row in rows:
+                reason = validate_emitted_row(row)
+                if reason:
+                    raise RuntimeError(f"compact contract gate failed: {reason}")
+            result["manifest"]["dataset_hash"] = dataset_hash(rows)
         data = tmp / "dataset.jsonl"
         manifest = tmp / "manifest.json"
-        write_jsonl(data, result["rows"])
+        write_jsonl(data, rows)
         from generators.manifest import write_manifest as write_canonical_manifest
 
         write_canonical_manifest(manifest, result["manifest"])

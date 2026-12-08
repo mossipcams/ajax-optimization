@@ -113,7 +113,7 @@ def inspect_dataset(
                     if fn["name"] in tool_map:
                         raise ValueError(f"duplicate offered tool {fn['name']!r}")
                     tool_map[fn["name"]] = fn
-                offered = set(tool_map)
+                offered = {namespaced_tool_name(known_tool_names.get(name, name)) for name in tool_map}
                 if not core_tools <= offered:
                     raise ValueError(f"missing core tools {sorted(core_tools - offered)}")
             except (json.JSONDecodeError, ValueError, AttributeError) as exc:
@@ -167,7 +167,7 @@ def inspect_dataset(
                         expected_targets = meta.get("expected_target_names") or []
                         if target and (not isinstance(expected_targets, list) or target not in expected_targets):
                             raise ValueError(f"unknown target {target!r} (not in metadata.expected_target_names)")
-                        row_positive_tools.add(name)
+                        row_positive_tools.add(namespaced_tool_name(base))
                         row_calls.append((name, arguments))
                     except Exception as exc:
                         invalid_calls += 1

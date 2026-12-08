@@ -53,9 +53,10 @@ that order; each stage is also a standalone command. Host paths and the GPU lock
 - **Command:** `./sayso generate`. Internally runs
   `python -m generators.cli --config <generation-config> --output <dataset> --manifest <manifest>`
   with the working directory set to `training/` (see `cmd_generate` in `sayso`).
-- **Config it reads:** `training/configs/generation/full_sft_v17.yaml`, named by the
+- **Config it reads:** `training/configs/generation/full_sft_v18_compact.yaml`, named by the
   `GENERATION_CONFIG` constant in `sayso`. The generator configs under
-  `training/configs/generation/` are versioned (`full_sft_v4.yaml` … `full_sft_v17.yaml`,
+  `training/configs/generation/` are versioned (`full_sft_v4.yaml` … `full_sft_v18.yaml`,
+`full_sft_v18_compact.yaml`,
   plus `production.yaml` and `smoke.yaml`).
 - **Inputs:** the generation config; the pinned tool contract
   `schemas/sayso-tool-schema-v2.json` (referenced by the config's `schema.path`); the real-home
@@ -212,7 +213,7 @@ direction rather than proceeding.
    held at `VAL_RATIO = 0.05` in `sayso`.
 5. **Schema-conditioned function-calling labels; no ChatML `<tool_call>` labels.** The label format is the
    pinned contract rendered by `training/scripts/export_llamafactory_view.py`, validated against
-   `schemas/sayso-tool-schema-v2.json`.
+   `schemas/sayso-tool-schema-v2.json`. The system prompt is the prompt contract in invariant 18.
 6. **No eval case IDs or utterances from `evals/cases/` in training data.** Enforced by
    `check_quality_eval_overlap` in `training/generators/validation.py` against the held-out set
    `excluded_train_utterances()` (`evals.cases`).
@@ -269,6 +270,21 @@ direction rather than proceeding.
     environment (`PYTHON`) from its snapshot; and committed `HEAD` has the same `training/generators`
     tree and the same `vendor/SaySo` gitlink (`sayso_commit`) as the snapshot. Defined by
     `check_trainable` in `training/dataset_gates.py` and the call in `cmd_train` in `sayso`.
+
+18. **Prompt contract: the generator renders SaySo's compact prompt (user-approved 2026-12-08).** A generation
+    config with `prompt_format: compact` (`training/configs/generation/full_sft_v18_compact.yaml`, the
+    `GENERATION_CONFIG` default) renders every canonical row's system message with SaySo's
+    `compact_prompt.render_system_prompt` over the structured home, using the device set the SaySo eval's
+    `_compact_devices` builds (exposed and context entities, excluding the calendar and script domains),
+    and SaySo's `render_area_context` for the area block. Emitted rows carry plain tool names that map to
+    `ALLOWED_HASS_TOOLS`, plain tool names in tool calls and tool results, and `metadata.contract:
+    compact_v1`; `validate_emitted_row` rejects any other shape. Rows from a `prompt_format` absent or
+    `sayso` config keep the `Static Context` system prompt and `metadata.contract: production_v3`, so the
+    champion corpus reproduces byte-identically. Export applies no conversion to compact rows: `./sayso run`
+    exports without a render config. The `prompt_format: compact` export hook (`compact_format.py`) is kept
+    for sayso-format corpora. Defined by `prompt_format` in `training/generators/config.py`,
+    `compact_system_prompt` and `emit_compact_row` in `training/generators/context.py`, and
+    `validate_emitted_row` in `training/generators/validation.py`.
 
 ## Guard rails
 

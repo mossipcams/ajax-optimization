@@ -10,7 +10,7 @@ from datetime import datetime, timedelta
 from typing import Any
 
 from generators.capability_registry import operation_spec
-from generators.context import _dump, area_context_for, system_prompt
+from generators.context import _dump, area_context_for, prompt_contract, system_prompt
 from generators.planning import CORE_TOOL_NAMES
 from generators.tools import namespaced_tool_name, production_catalog, script_tools
 
@@ -184,7 +184,7 @@ def _production_metadata(spec: dict[str, Any], offered: list[dict[str, Any]], ut
         "unavailable": spec["expected"].get("unavailable"),
         "unavailable_tools": spec["expected"].get("unavailable_tools", []),
         "linguistics": spec.get("linguistics", []),
-        "contract": "production_v3",
+        "contract": prompt_contract(),
         "area_context": area_context_for(spec["home"], utterance.strip()).as_dict(),
         "offered_tool_count": len(offered),
         "catalog_source": "production_exposure",
@@ -935,7 +935,7 @@ def render_example(spec: dict[str, Any]) -> dict[str, Any]:
         "unavailable": spec["expected"].get("unavailable"),
         "unavailable_tools": spec["expected"].get("unavailable_tools", []),
         "linguistics": spec.get("linguistics", []),
-        "contract": "production_v3",
+        "contract": prompt_contract(),
         "area_context": area_context_for(spec["home"], utterance.strip()).as_dict(),
         "offered_tool_count": len(offered),
         "catalog_source": "production_exposure",

@@ -14,8 +14,8 @@ from pathlib import Path
 
 import yaml
 
-from adapters.schema import tool_schema_map, validate_tool_arguments, v2_openai_tools
-from generators.context import STATIC_CONTEXT_HEADER
+from adapters.schema import ALLOWED_HASS_TOOLS, tool_schema_map, validate_tool_arguments, v2_openai_tools
+from generators.context import COMPACT_CONTRACT, STATIC_CONTEXT_HEADER
 from generators.tools import _OPERATION_TOOLS, HA_TOOL_NAMESPACES, namespaced_tool_name, script_tool_name
 from generators.capability_registry import CAPABILITIES, SupportLevel, entity_supports, is_satellite_name
 from generators.config import DEFAULT_TOKEN_BUDGET
@@ -603,7 +603,7 @@ def _static_entities(system_prompt: str) -> tuple[dict[str, Any], ...]:
     """Entities listed in the static context: names (aliases included), domain, areas."""
     _, header, rest = system_prompt.partition(STATIC_CONTEXT_HEADER)
     if not header:
-        return ()
+        return _compact_entities(system_prompt)
     block: list[str] = []
     for line in rest.split("\n"):
         if line.startswith(("- ", " ")):
@@ -616,6 +616,72 @@ def _static_entities(system_prompt: str) -> tuple[dict[str, Any], ...]:
         areas = [area.strip() for area in str(entry.get("areas") or "").split(", ") if area.strip()]
         entities.append({"names": names, "domain": entry.get("domain"), "areas": areas})
     return tuple(entities)
+
+
+_COMPACT_DEVICE_LINE = re.compile(r"(.+) \(([^()]+)\)")
+_COMPACT_AREA_PREFIXES = ("satellite_area:", "target_area:", "target_area_source:")
+_NAMESPACED_TOOL_NAMES = tuple(namespaced_tool_name(bare) for bare in HA_TOOL_NAMESPACES)
+_SCRIPT_PARAMETERS = {"type": "object", "properties": {}}
+
+
+def _compact_entities(system_prompt: str) -> tuple[dict[str, Any], ...]:
+    lines = system_prompt.split("\n")
+    if "Devices:" not in lines:
+        return ()
+    entities: list[dict[str, Any]] = []
+    area: str | None = None
+    for line in lines[lines.index("Devices:") + 1 :]:
+        if line.startswith("Area context:"):
+            break
+        if line.startswith("## "):
+            area = line[3:]
+            continue
+        if not line.startswith("- "):
+            continue
+        device, _, alias_text = line[2:].partition(", also called: ")
+        match = _COMPACT_DEVICE_LINE.fullmatch(device)
+        if match is None:
+            raise ValueError(f"malformed compact device line: {line!r}")
+        aliases = [alias.strip() for alias in alias_text.split(", ") if alias.strip()]
+        entities.append(
+            {
+                "names": [match.group(1), *aliases],
+                "domain": match.group(2),
+                "areas": [] if area in (None, "No area") else [area],
+            }
+        )
+    return tuple(entities)
+
+
+def validate_emitted_row(row: dict[str, Any]) -> str | None:
+    if (row.get("metadata") or {}).get("contract") != COMPACT_CONTRACT:
+        return "compact_contract_metadata"
+    messages = row.get("messages") or []
+    if not messages or messages[0].get("role") != "system":
+        return "compact_system_missing"
+    lines = _system_prompt(row).split("\n")
+    if "Devices:" not in lines:
+        return "compact_device_list_missing"
+    block = lines[-4:]
+    if block[0] != "Area context:" or any(
+        not line.startswith(prefix) for line, prefix in zip(block[1:], _COMPACT_AREA_PREFIXES)
+    ):
+        return "compact_area_block_missing"
+    tools = row.get("tools") or []
+    if any(
+        tool["function"]["name"] not in ALLOWED_HASS_TOOLS and tool["function"].get("parameters") != _SCRIPT_PARAMETERS
+        for tool in tools
+    ):
+        return "compact_tool_not_allowed"
+    offered = {tool["function"]["name"] for tool in tools}
+    for message in messages[1:]:
+        for call in message.get("tool_calls") or []:
+            if call["function"]["name"] not in offered:
+                return "compact_call_not_allowed"
+    serialized = json.dumps(messages, ensure_ascii=False)
+    if any(name in serialized for name in _NAMESPACED_TOOL_NAMES):
+        return "compact_namespaced_tool_name"
+    return None
 
 
 @lru_cache(maxsize=None)

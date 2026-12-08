@@ -71,6 +71,7 @@ class GeneratorConfig:
     wording_pile: dict[str, Any] | None = None
     pair_rates: dict[str, float] = field(default_factory=dict)
     ordinary_ops: tuple[tuple[str, str], ...] = ()
+    prompt_format: str = "sayso"
 
     def __post_init__(self) -> None:
         if self.synthetic_only:
@@ -109,6 +110,9 @@ class GeneratorConfig:
             for cap_name, op_name in self.ordinary_ops:
                 if cap_name not in CAPABILITIES or op_name not in _action_ops(CAPABILITIES[cap_name]):
                     raise ValueError(f"unknown ordinary_op {cap_name}.{op_name}")
+        from generators.context import set_prompt_format
+
+        set_prompt_format(self.prompt_format)
         from generators.utterances import set_wording_pile
 
         if self.wording_pile is None:
@@ -228,6 +232,7 @@ class GeneratorConfig:
             wording_pile=wording_pile,
             pair_rates={str(k): float(v) for k, v in (raw.get("pairs") or {}).items()},
             ordinary_ops=ordinary_ops,
+            prompt_format=str(raw.get("prompt_format", "sayso")),
         )
 
     def recipe_hash(self) -> str:
@@ -278,4 +283,6 @@ class GeneratorConfig:
             data["pair_rates"] = self.pair_rates
         if self.ordinary_ops:
             data["ordinary_ops"] = [f"{cap}.{op}" for cap, op in self.ordinary_ops]
+        if self.prompt_format != "sayso":
+            data["prompt_format"] = self.prompt_format
         return data

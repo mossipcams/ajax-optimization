@@ -163,6 +163,18 @@ script calls); excluding script and unavailable cases gives 385 vs 404. One trai
 seed per format. The home-llm format has no satellite area: 8 wrong_target_area
 flags vs 0 for native.
 
+### Compact prompt contract (generator)
+
+`GENERATION_CONFIG` points at `training/configs/generation/full_sft_v18_compact.yaml`
+(`prompt_format: compact`). The generator renders SaySo's compact prompt natively
+(`sayso_contract.compact_prompt`) from the structured home and emits plain tool names, so
+`./sayso generate` produces compact rows without a conversion step. The label gates read the
+compact device list and area block, and `validate_emitted_row` checks the emitted rows
+against `ALLOWED_HASS_TOOLS`. Sayso-format configs (`prompt_format` absent or `sayso`) are
+unchanged. Invariant 18 in [docs/PIPELINE.md](docs/PIPELINE.md) records the contract.
+`training/compact_format.py` and the `prompt_format: compact` export hook stay for the in-flight
+provenance of `render_compact_v18.yaml`; do not pass that render config to a compact corpus.
+
 ## Generation gates and snapshot backup
 
 `./sayso generate` snapshots the working tree to `refs/sayso/snapshots/<tree>` and runs the fast
