@@ -175,6 +175,10 @@ unchanged. Invariant 18 in [docs/PIPELINE.md](docs/PIPELINE.md) records the cont
 `training/compact_format.py` and the `prompt_format: compact` export hook stay for the in-flight
 provenance of `render_compact_v18.yaml`; do not pass that render config to a compact corpus.
 
+Pipeline evals use the generation config's `prompt_format` for the candidate and the champion record's
+`prompt_format` (default `sayso`) for the champion. `training_paths.configure()` registers the SaySo
+integration modules without Home Assistant.
+
 ## Generation gates and snapshot backup
 
 `./sayso generate` snapshots the working tree to `refs/sayso/snapshots/<tree>` and runs the fast

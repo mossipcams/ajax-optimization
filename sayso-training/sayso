@@ -218,7 +218,20 @@ def eval_data_args(record: dict) -> list[str]:
     return ["--eval-data", record["staged_eval_data"]] if record.get("staged_eval_data") else []
 
 
-def eval_checkpoint(checkpoint: str, out_name: str, suite: str, profile: str | None = None) -> tuple[bool, dict]:
+def config_prompt_format(config: str | None) -> str:
+    if not config:
+        return "sayso"
+    import yaml
+    recipe = yaml.safe_load((ROOT / config).read_text(encoding="utf-8")) or {}
+    return recipe.get("prompt_format", "sayso")
+
+
+def format_args(prompt_format: str) -> dict:
+    return {} if prompt_format == "sayso" else {"prompt_format": prompt_format}
+
+
+def eval_checkpoint(checkpoint: str, out_name: str, suite: str, profile: str | None = None,
+                    prompt_format: str = "sayso") -> tuple[bool, dict]:
     """HF checkpoints score in the trainer container (FP32); host-side GGUFs score through llama-cpp-python."""
     out_name = f"{out_name}-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}"
     results = EVAL_RESULTS / out_name
@@ -233,6 +246,7 @@ def eval_checkpoint(checkpoint: str, out_name: str, suite: str, profile: str | N
                "--suite", suite, "--out", f"{HOST}/lfm/runs/sayso-promotion/{out_name}"]
     if profile:
         cmd.extend(("--profile", profile))
+    cmd.extend(("--prompt-format", prompt_format))
     result = subprocess.run(cmd, cwd=ROOT)
     summaries: dict[str, dict] = {}
     for summary_path in results.glob("*/summary.json"):
@@ -305,7 +319,8 @@ def eval_heldout(training: dict, checkpoint: str, name: str) -> dict:
 
 def score_checkpoint(training: dict, name: str, safety: set[str]) -> tuple[dict, dict]:
     checkpoint = f"{training['output']}/{name}"
-    _, summaries = eval_checkpoint(checkpoint, f"{training['train_id']}-auto-{name}", "promotion")
+    _, summaries = eval_checkpoint(checkpoint, f"{training['train_id']}-auto-{name}", "promotion",
+                                   **format_args(config_prompt_format(training.get("config"))))
     promotion = suite_summary(summaries, "promotion")
     heldout = eval_heldout(training, checkpoint, name)
     flags = promotion["summary"]["flags"]
@@ -573,7 +588,8 @@ def cmd_canary(args: argparse.Namespace) -> None:
                  *train_seed_args(getattr(args, "train_seed", None))])
         finally:
             settle_gpu()
-    passed, metrics = eval_checkpoint(checkpoint, f"{run_id}-canary-eval", "smoke", "canary")
+    passed, metrics = eval_checkpoint(checkpoint, f"{run_id}-canary-eval", "smoke", "canary",
+                                      **format_args(config_prompt_format(record.get("config"))))
     manifest = EVAL_RESULTS / f"{run_id}-canary" / "manifest.json"
     schedule = {key: load(manifest).get(key) for key in ("final_step", "max_steps", "last_logged_learning_rate")} \
         if manifest.is_file() else None
@@ -719,13 +735,17 @@ def cmd_eval(args: argparse.Namespace) -> None:
     champion = load(BASELINE)["eval"]["champion"]
     if digest(Path(champion["gguf"])) != champion["gguf_sha256"]:
         raise SystemExit(f"Champion GGUF does not match its recorded sha256: {champion['gguf']}")
+    candidate_format = format_args(config_prompt_format(training.get("config")))
+    champion_format = format_args(champion.get("prompt_format", "sayso"))
     gguf, gguf_sha256 = export_release(training, checkpoint)
     candidate: dict[str, dict] = {}
     baseline: dict[str, dict] = {}
     for suite in RELEASE_SUITES:
-        _, summaries = eval_checkpoint(str(gguf), f"{training['train_id']}-release-{suite}", suite)
+        _, summaries = eval_checkpoint(str(gguf), f"{training['train_id']}-release-{suite}", suite,
+                                       **candidate_format)
         candidate[suite] = suite_summary(summaries, suite)
-        _, summaries = eval_checkpoint(champion["gguf"], f"{training['train_id']}-champion-{suite}", suite)
+        _, summaries = eval_checkpoint(champion["gguf"], f"{training['train_id']}-champion-{suite}", suite,
+                                       **champion_format)
         baseline[suite] = suite_summary(summaries, suite)
     comparison = compare_release({suite: outcomes(summary) for suite, summary in candidate.items()},
                                  {suite: outcomes(summary) for suite, summary in baseline.items()},
