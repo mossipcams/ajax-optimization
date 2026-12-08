@@ -23,28 +23,27 @@ as authoritative over generated summaries.
 
 ## RTK
 
-When RTK and its guidance are available through the repository, active harness,
-or local environment, read that guidance and use RTK for the shell commands it
-covers. Do not assume a Codex-only location or invent missing RTK behavior.
-
-RTK must not be required for remote agents or environments where it is
-unavailable. No local-machine-only file may be required for repository
-correctness or remote execution.
+Use RTK for the shell commands its guidance covers when it is available. RTK and
+local-machine-only files must never be required for repository correctness or remote agents (GitHub CI runs without them).
 
 ## Repository scope
 
 This repo holds the llama.cpp serving configuration, Vulkan kernel patches, and
-benchmarks for Qwen3.8-27B on a single RX 7900 XTX, plus SaySo training and wake
+benchmarks for Qwen4-35B-A3B on a single RX 7900 XTX, plus SaySo training and wake
 tooling in `sayso-training/`. The serving goal is maximum decode tok/s inside a
 fixed layout.
 
 Serving-only hard constraints unless the user says otherwise:
 
-- Keep 1 slot with the full 163840 context (`--parallel 1`, `--ctx-size 163840`,
-  no `--kv-unified`). Propose layout changes; never apply them.
-- GPU-side changes only: no CPU or RAM offload (layers, KV, experts), and do not
-  add or optimize host-side work. If a GPU bottleneck traces to CPU-bound host
-  code, name it and stop.
+- Keep the prod layout of 2 slots sharing one unified 196608-token context
+  (`--parallel 2`, `--ctx-size 196608`, `--kv-unified`). Propose layout changes;
+  never apply them. The prod profile lives on the GPU host
+  (`/srv/llm/run/llama-compose.active`), not in this repo.
+- GPU-side changes only: no CPU or RAM offload of layers, KV or experts; the one
+  approved exception is the n-gram table (`--override-tensor per_layer_token_embd=CPU`)
+  and the prompt cache (`--cache-ram 4096`) in host RAM. Do not add or optimize
+  other host-side work; if a GPU bottleneck traces to CPU-bound host code, name
+  it and stop.
 - Apply a measured tok/s win directly (back up, restart through the GPU lock,
   verify), and report what it costs. Do not ask the user to arbitrate secondary
   trade-offs.
@@ -59,8 +58,6 @@ Serving-only hard constraints unless the user says otherwise:
   is `LFM2.5-230M-Base` with schema-conditioned function calling.
   `ALLOWED_HASS_TOOLS` validates the pinned training contract only — it does
   not define runtime support.
-- Do not train on ChatML `<tool_call>` labels or on eval case IDs/utterances
-  from `sayso-training/evals/cases/`.
 - Do not expand corpora past the reviewed `sayso-training/evals/cases/`
   and training gold sets.
 - `--accept-drift` needs a real reason (what changed and why the new output is wanted), and gate code (`sayso`, `training/dataset_gates.py`, tests, the golden snapshot, validation gates) is never edited to make a run pass.
@@ -96,13 +93,16 @@ Serving-only hard constraints unless the user says otherwise:
   make a change pass. Fix implementation failures rather than weakening checks.
 - Do not claim validation passed unless the command actually ran and passed.
   Never hide failed commands; report failures and skipped checks with reasons.
-- Do not add generated code, large snapshots, or lockstep rewrites unless the
-  task requires them.
+- Do not add generated code or lockstep rewrites unless the task requires them.
 - Update `README.md` and `docs/RESULTS.md` when behavior, commands, results, or
   workflows change.
-- Never commit secrets. Reference them by environment variable name only.
-- Do not force-push, and do not add `Co-Authored-By` or tool-attribution lines
-  to commits or pull requests.
+- Run `pre-commit install` once per clone. The hooks reject code comments,
+  attribution trailers (Co-Authored-By, Generated with ...), secrets, and files
+  over 1 MB; the agent-contract CI workflow repeats these checks on every PR.
+  Never bypass them with --no-verify.
+- Do not force-push (blocked on main by the protect-main ruleset and in the
+  Claude/Codex/Cursor project permissions). Reference secrets by environment
+  variable name only.
 
 ## Simplicity and reuse
 
@@ -111,14 +111,6 @@ Serving-only hard constraints unless the user says otherwise:
   task requires.
 - Prefer reusing existing code over writing a new equivalent. Search before you
   write.
-
-## Code search
-
-- `rg` for text: strings, config keys, errors, comments.
-- `ast-grep` (see skill) when structure matters: calls/definitions where rg hits
-  comments or strings, and ALL multi-file rewrites. Never sed/regex rewrites on
-  code.
-- `ast-grep outline` before reading an unfamiliar file in full.
 
 ## Delegation
 
@@ -134,7 +126,9 @@ is evidence, not approval. Live-host operations (running benchmarks, deploying
 to the GPU host) are not repository writes and do not need delegation.
 
 Never spawn native harness subagents (Cursor Task, best-of-n, Claude/Codex/Pi
-task children) for any work. A delegate must run in-process. When the delegate
+task children) for any work. A delegate must run in-process. The Agent tool is
+denied in `.claude/settings.json`, but pi has no permission system, so the rule
+stays binding everywhere. When the delegate
 fails, re-route through the router; do not take over. Do not duplicate model
 rankings or exact model IDs in this file.
 
@@ -159,10 +153,11 @@ delta, confirm scope, and independently accept or reject the result.
 
 ## No code comments
 
-Code must never contain comments. Do not add `#` comments or docstrings to
-`.py` files, and do not add `#` comments to `.sh` files — new or existing.
-Shebang lines on line 1 are the only allowed `#` line. If a change seems to
-need a comment, restructure the code or name it so the comment is unnecessary.
+Code must never contain comments: no `#` comments or docstrings in `.py` files
+and no `#` comments in `.sh` files; a line-1 shebang is the only allowed `#`
+line. `checks/no_comments.py` enforces this on changed files in pre-commit and
+CI, so editing a file means removing its existing comments. If a change seems to
+need a comment, restructure or rename instead.
 
 ## Verification and reporting
 

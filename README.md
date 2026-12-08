@@ -6,7 +6,7 @@ The prod right before the Qwen4 switch was Qwen3.8-27B-pi on llama.cpp Vulkan (2
 `patches/0011`-`0016`) with a DFlash 2 drafter on ROCm, before Qwen3.8-27B-pi returned. Earlier stacks are kept as history and describe previous production, not the current one: Swift-1.5 Qwen3.8-27B Q4_K_M + MTP draft + ngram-mod on RADV.
 The repository also hosts [SaySo training and wake tooling](sayso-training/README.md).
 
-Serving goal: maximum decode tok/s inside a fixed layout. Current layout: 2 slots sharing the 196608 context (`--kv-unified`), q8_0 KV. The GPU-only rule holds except one explicit user-approved exception: the n-gram/Engram table (`per_layer_token_embd`) stays in host RAM via `--override-tensor per_layer_token_embd=CPU --lazy-mode on`. Qwen3.8-27B-pi ran 2 slots sharing 163840; Inkling-2-Mini on Nib and Swift-1.5 used 1 slot with the full 163840 context.
+Serving goal: maximum decode tok/s inside a fixed layout. Current layout: 2 slots sharing a unified 196608 context (`--kv-unified`), q8_0 KV, all layers on GPU. The GPU-only rule holds except explicit user-approved exceptions: the n-gram/Engram table (`per_layer_token_embd`) and the prompt cache stay in host RAM (the n-gram table via `--override-tensor per_layer_token_embd=CPU --lazy-mode on`). Qwen3.8-27B-pi ran 2 slots sharing 163840; Inkling-2-Mini on Nib and Swift-1.5 used 1 slot with the full 163840 context.
 
 ## Current prod layout (Qwen4-35B-A3B)
 
@@ -73,6 +73,13 @@ brings in 0011-0015. Runtime env vars:
 - `NIB_PARK_MIB` — cap on the park pool in MiB, applied on top of free VRAM minus 768 MiB.
 - `NIB_NGRAM` — prompt-lookup n-gram drafts (prod `0`).
 - `NIB_STAGE_PROF` — per-stage round timer, printed to the log; opt-in, needs `--no-graph` (prod unset).
+
+## Repository checks
+
+Run `pre-commit install` once per clone. The hooks in `.pre-commit-config.yaml`
+run `checks/no_comments.py` (pre-commit), `checks/attribution.py` (commit-msg),
+gitleaks, and `check-added-large-files` (1 MB limit). `.github/workflows/agent-contract.yml`
+reruns them on PRs. Tests for the checks live in `checks/test_checks.py`.
 
 ## Reproduce the kernel change
 

@@ -6,9 +6,10 @@ from collections import Counter
 import copy
 import json
 import random
+import zlib
 from typing import Any
 
-from generators.capability_registry import CAPABILITIES, operation_spec, trainable_operations
+from generators.capability_registry import CAPABILITIES, is_satellite, operation_spec, trainable_operations
 from generators.config import GeneratorConfig
 from generators.deduplication import DuplicateTracker, pair_hash
 from generators.grounding import is_blocked_request, pick_variant
@@ -82,6 +83,7 @@ from generators.utterances import (
     discrimination_utterance,
     expand_utterance,
     finalize_training_utterance,
+    names_other_device,
     request_seed_from_spec,
 )
 from generators.validation import (
@@ -178,7 +180,7 @@ def _contrast_row(
     spec.update(
         family="contrast",
         utterance=item["utterance"],
-        spoken_targets={name: f"the {item['noun'].casefold()}"} if name in present else {},
+        spoken_targets={name: item["spoken"]} if name in present else {},
         removed_tools=item["withheld_tools"],
         full_tool_catalog=True,
         semantic_id=f"{item['contrast_group']}_{position}",
@@ -301,6 +303,18 @@ def _labelled_gate_row(row: dict[str, Any]) -> dict[str, Any]:
     return {**row, "messages": messages}
 
 
+def _spoken_as_light_steer_rate(config: GeneratorConfig) -> float:
+    rate = config.switch_spoken_as_light_rate
+    if not rate:
+        return 0.0
+    share = (config.allocations or {}).get("ordinary", 0.5)
+    share *= 1.0 - config.real_home_rate
+    share *= 1.0 - config.grounding_rate
+    if share <= 0.0:
+        return 0.0
+    return min(rate / share, 1.0)
+
+
 def generate_row(
     slot: dict[str, Any],
     config: GeneratorConfig,
@@ -340,10 +354,7 @@ def generate_row(
             spec = {**candidate, "utterance": utterance}
             break
         if spec is None:
-            raise RuntimeError(
-                f"area scenario {area_scenario!r} slot {slot['index']}: every surface form across "
-                f"{AREA_ESCAPE_SHIFTS} shifts overlaps the eval set (exact or fuzzy)"
-            )
+            return None, "area_eval_overlap"
         spec["full_tool_catalog"] = True
         if spec["utterance"].casefold() in excluded:
             return None, "excluded_prompt"
@@ -454,6 +465,7 @@ def generate_row(
     real_home_row = False
     grounding_family = None
     variant = None
+    spoken_steer = False
     if capability == "datetime":
         robustness = "datetime"
         targeting = "context"
@@ -475,6 +487,22 @@ def generate_row(
         ):
             robustness = "exclusion"
         targeting = pick_targeting(cap, rng, robustness, operation=operation)
+        if (
+            config.switch_spoken_as_light_rate
+            and family in {None, "ordinary"}
+            and real_home_selected is not True
+            and not slot.get("grounding")
+        ):
+            steer_rng = random.Random(
+                zlib.crc32(f"switch-spoken-as-light:{slot['index']}:{config.seed}".encode())
+            )
+            if steer_rng.random() < _spoken_as_light_steer_rate(config):
+                capability = "switches"
+                if operation not in {"turn_on", "turn_off"}:
+                    operation = "turn_on" if steer_rng.random() < 0.5 else "turn_off"
+                robustness = "ordinary"
+                targeting = "individual"
+                spoken_steer = True
         if robustness == "large_home":
             home_size = max(home_size, 64)
         if (
@@ -488,11 +516,11 @@ def generate_row(
             rng.random() < config.real_home_rate
             if real_home_selected is None else real_home_selected
         )
-        if family in REAL_HOME_EXCLUDED_FAMILIES:
+        if family in REAL_HOME_EXCLUDED_FAMILIES or spoken_steer:
             select_real_home = False
         variant = (
             pick_variant(capability, operation, slot["index"] + attempt, variants=grounding_variants)
-            if grounding_variants else None
+            if grounding_variants and not spoken_steer else None
         )
         if variant is not None:
             pass
@@ -521,9 +549,9 @@ def generate_row(
                         return None, "family_mismatch"
                     absence_area = rng.choice(absent_areas)
             real_home_row = True
-        elif grounding_rate and grounding_required:
+        elif not spoken_steer and grounding_rate and grounding_required:
             variant = pick_variant(capability, operation, slot["index"] + attempt)
-        elif grounding_rate and rng.random() < grounding_rate:
+        elif not spoken_steer and grounding_rate and rng.random() < grounding_rate:
             variant = pick_variant(capability, operation, slot["index"] + attempt)
         if variant is not None:
             home = copy.deepcopy(variant["home"])
@@ -559,6 +587,7 @@ def generate_row(
         target_usage=real_home_usage if real_home_row else None,
         family=None if real_home_row and family in REAL_HOME_REFUSAL_FAMILIES else family,
         bare_name_rate=config.bare_name_rate,
+        switch_spoken_as_light_rate=1.0 if spoken_steer else 0.0,
         request_intent={"area": absence_area} if absence_area else (variant.get("request_intent") if variant else None),
     )
     if real_home_row:
@@ -609,8 +638,6 @@ def generate_row(
         family = {"action": "ordinary", "status": "status", "no_action": "absence"}.get(kind, family)
         scenario["family"] = family
     spec = scenario_to_spec(scenario)
-    if media_ambiguity:
-        spec["request_intent"] = scenario["request_intent"]
     if family == "absence" and not media_ambiguity and not real_home_row and rng.random() < UNEXPOSED_DOMAIN_RATE:
         unexposed = expected_unexposed_domain(spec["home"], rng)
         if unexposed is not None:
@@ -636,11 +663,13 @@ def generate_row(
     follow_up_clarify_candidates: list[str] | None = None
     if family == "correction":
         entity = scenario.get("target_entity")
-        if entity is None or entity_name_contains_area(entity):
+        if entity is None or entity_name_contains_area(entity) or is_satellite(entity):
             return None, "family_mismatch"
         spec["correction_wrong_name"] = f"{entity['area']} {entity['name']}"
         area = entity["area"]
         name = entity["name"]
+        if names_other_device(spec["home"]["entities"], entity, f"the {area} {name}"):
+            return None, "family_mismatch"
         spec["spoken_targets"] = {name: f"the {area} {name}"}
     if family == "follow_up":
         candidates = list(expected.get("candidates") or [])
@@ -726,6 +755,7 @@ def generate_row(
     discrimination = False
     if (
         discrimination_required
+        and not spoken_steer
         and variant is None
         and expected.get("kind") == "action"
         and scenario.get("targeting") == "individual"

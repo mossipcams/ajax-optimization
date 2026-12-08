@@ -30,6 +30,7 @@ HA_TOOL_NAMESPACES: dict[str, str] = {
     "HassPauseTimer": "intent",
     "HassSetVolume": "media_player",
     "HassSetVolumeRelative": "media_player",
+    "HassSetPosition": "intent",
     "HassStartTimer": "intent",
     "HassTimerStatus": "intent",
     "HassTurnOff": "intent",
@@ -64,6 +65,16 @@ def compile_catalog(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
     )
 
 
+_DOMAIN_GATED_TOOLS: dict[str, frozenset[str]] = {"HassSetPosition": frozenset({"cover", "valve"})}
+
+
+def _offered(name: str, domains: set[str]) -> bool:
+    gate = _DOMAIN_GATED_TOOLS.get(name)
+    if gate is not None:
+        return bool(gate & domains)
+    return HA_TOOL_NAMESPACES[name] in _ALWAYS_OFFERED_NAMESPACES | domains
+
+
 def production_catalog(
     home: dict[str, Any], *, removed_tools: tuple[str, ...] | list[str] = ()
 ) -> list[dict[str, Any]]:
@@ -71,7 +82,7 @@ def production_catalog(
     offered = [
         tool
         for tool in v2_openai_tools()
-        if HA_TOOL_NAMESPACES[tool["function"]["name"]] in _ALWAYS_OFFERED_NAMESPACES | domains
+        if _offered(tool["function"]["name"], domains)
     ]
     catalog = compile_catalog([*offered, *script_tools(home)])
     unknown = set(removed_tools) - {tool["function"]["name"] for tool in catalog}
@@ -137,6 +148,16 @@ def build_light_set(entity: dict[str, Any], rng: random.Random, operation: str) 
     elif operation == "set_color_temperature":
         args["temperature"] = rng.choice((2700, 3000, 4000, 5000))
     return {"name": "HassLightSet", "arguments": args}
+
+
+_POSITION_CHOICES: tuple[int, ...] = (10, 20, 25, 30, 40, 50, 60, 70, 75, 80, 90)
+
+
+def build_set_position(entity: dict[str, Any], rng: random.Random) -> dict[str, Any]:
+    return {
+        "name": "HassSetPosition",
+        "arguments": {"name": entity["name"], "position": rng.choice(_POSITION_CHOICES)},
+    }
 
 
 def build_fan_speed(entity: dict[str, Any], rng: random.Random) -> dict[str, Any]:
@@ -363,9 +384,11 @@ def build_area_call(
         args["domain"] = ["lock"]
     elif cap.device_class:
         args["device_class"] = [cap.device_class]
-    if tool in {"HassMediaSearchAndPlay", "HassSetVolumeRelative", "HassClimateSetTemperature"}:
+    if tool in {"HassMediaSearchAndPlay", "HassSetVolumeRelative", "HassClimateSetTemperature", "HassSetPosition"}:
         args.pop("domain", None)
         args.pop("device_class", None)
+    if tool == "HassSetPosition" and rng:
+        args["position"] = rng.choice(_POSITION_CHOICES)
     if tool == "HassLightSet" and rng:
         settings = build_light_set({"name": "", "domain": "light"}, rng, operation)["arguments"]
         args.update({key: value for key, value in settings.items() if key not in {"name", "domain"}})
@@ -398,6 +421,7 @@ _OPERATION_TOOLS: dict[str, str] = {
     "set_color_temperature": "HassLightSet",
     "set_speed": "HassFanSetSpeed",
     "set_temperature": "HassClimateSetTemperature",
+    "set_position": "HassSetPosition",
     "play": "HassMediaUnpause",
     "pause": "HassMediaPause",
     "next_track": "HassMediaNext",
@@ -441,6 +465,7 @@ _ENTITY_CALLS: dict[str, Callable[[dict[str, Any], random.Random], dict[str, Any
     "unlock": lambda entity, _rng: build_turn_off(entity),
     "set_speed": build_fan_speed,
     "set_temperature": build_climate_set_temperature,
+    "set_position": build_set_position,
     "play": lambda entity, _rng: build_media_unpause(entity),
     "pause": lambda entity, _rng: build_media_pause(entity),
     "volume_set": build_set_volume,

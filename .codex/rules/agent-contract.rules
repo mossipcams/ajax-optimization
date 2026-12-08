@@ -1,0 +1,63 @@
+prefix_rule(
+    pattern = ["git", "push", "--force"],
+    decision = "forbidden",
+    justification = "AGENTS.md: do not force-push; history rewrites on shared branches need explicit user approval.",
+    match = [["git", "push", "--force", "origin", "feature"]],
+    not_match = [["git", "push", "origin", "feature"]],
+)
+
+prefix_rule(
+    pattern = ["git", "push", "-f"],
+    decision = "forbidden",
+    justification = "AGENTS.md: do not force-push; history rewrites on shared branches need explicit user approval.",
+    match = [["git", "push", "-f", "origin", "feature"]],
+    not_match = [["git", "push", "--set-upstream", "origin", "feature"]],
+)
+
+prefix_rule(
+    pattern = ["git", "push", "--force-with-lease"],
+    decision = "forbidden",
+    justification = "AGENTS.md: do not force-push, including --force-with-lease; it still rewrites remote history.",
+    match = [["git", "push", "--force-with-lease", "origin", "feature"]],
+    not_match = [["git", "push", "--force-if-includes", "origin", "feature"]],
+)
+
+prefix_rule(
+    pattern = ["git", "rebase"],
+    decision = "prompt",
+    justification = "AGENTS.md: rebase, merge, branch switch, and PR merge need explicit user authorization.",
+    match = [["git", "rebase", "origin/main"]],
+    not_match = [["git", "rebase-status"]],
+)
+
+prefix_rule(
+    pattern = ["git", "merge"],
+    decision = "prompt",
+    justification = "AGENTS.md: rebase, merge, branch switch, and PR merge need explicit user authorization.",
+    match = [["git", "merge", "origin/main"]],
+    not_match = [["git", "mergetool"]],
+)
+
+prefix_rule(
+    pattern = ["git", "switch"],
+    decision = "prompt",
+    justification = "AGENTS.md: rebase, merge, branch switch, and PR merge need explicit user authorization.",
+    match = [["git", "switch", "main"]],
+    not_match = [["git", "status"]],
+)
+
+prefix_rule(
+    pattern = ["git", "checkout", "-b"],
+    decision = "prompt",
+    justification = "AGENTS.md: creating branches needs explicit user authorization.",
+    match = [["git", "checkout", "-b", "new-branch"]],
+    not_match = [["git", "checkout", "main"]],
+)
+
+prefix_rule(
+    pattern = ["gh", "pr", "merge"],
+    decision = "prompt",
+    justification = "AGENTS.md: rebase, merge, branch switch, and PR merge need explicit user authorization.",
+    match = [["gh", "pr", "merge", "42", "--squash"]],
+    not_match = [["gh", "pr", "view", "42"]],
+)

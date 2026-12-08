@@ -150,8 +150,6 @@ def _pick_family_slot(
     open_slots = [slot for slot in needed if slot.index not in closed]
     if open_slots:
         return rng.choice(open_slots)
-    # Area slots cannot be reassigned, and each retry draws a fresh home, so a pending area slot
-    # keeps being retried. Only when no such slot is left is a dead slot a real stall.
     retriable = [slot for slot in needed if slot.area_scenario]
     stuck = [slot for slot in needed if dead and slot.index in dead]
     if stuck and not retriable:
@@ -302,7 +300,6 @@ def run_generation(config: GeneratorConfig) -> dict[str, Any]:
 
 
 class _StagedDuplicateTracker(DuplicateTracker):
-    """One attempt's view of the shared tracker. Reads see both; writes stay here until commit()."""
 
     def __init__(self, shared: DuplicateTracker) -> None:
         super().__init__(near_limit=shared.near_limit)
@@ -316,14 +313,11 @@ class _StagedDuplicateTracker(DuplicateTracker):
         self._specs.append(spec)
 
     def commit(self) -> None:
-        # A row the row-level validators reject must not reserve its utterance or semantic id.
         for spec in self._specs:
             self._shared.record(spec)
 
 
 def _row_rejection(row: dict[str, Any]) -> str | None:
-    """Reject reason from the row-level validators, or None when the row may be accepted."""
-    # Only trained turns are labels; a correction's untrained first try may name a missing entity on purpose.
     trained = {
         **row,
         "messages": [
@@ -336,8 +330,6 @@ def _row_rejection(row: dict[str, Any]) -> str | None:
     system = next(
         (str(m.get("content") or "") for m in row["messages"] if m["role"] == "system"), ""
     )
-    # The real home shares device names with the nonstandard evals (e.g. 'TV'), so its rows get only the
-    # exact normalized match; the fuzzy Jaccard check would reject ordinary real-home TV commands.
     real_home = bool(row.get("metadata", {}).get("real_home"))
     for message in row["messages"]:
         if message["role"] != "user":
@@ -351,7 +343,6 @@ def _row_rejection(row: dict[str, Any]) -> str | None:
 
 
 def _contrast_grounding_share(plan: AllocationPlan | None, count: int) -> float:
-    # Contrast rows are grounding counterfactuals, so the planned contrast slots add to the reachable rate.
     if plan is None:
         return 0.0
     return plan.requested.get("contrast", 0) / max(count, 1)
@@ -550,8 +541,6 @@ def _run_generation(config: GeneratorConfig) -> dict[str, Any]:
         carrier = quota is None and slot_can_carry_grounding(slot)
         want_grounding = False
         recipe_variant = None
-        # Contrast rows can meet the rate before every catalogue family is covered, so the catalogue is
-        # still offered while families are missing; past the rate, only those missing families are taken.
         if grounding_rate > 0 and (grounding_deficit > 0 or grounding_missing):
             rate_hit = grounding_deficit > 0 and rng.random() < min(1.0, grounding_deficit / rows_remaining)
             if quota is not None:
@@ -585,7 +574,6 @@ def _run_generation(config: GeneratorConfig) -> dict[str, Any]:
             if forced is not None:
                 slot = forced
             elif (slot["capability"], slot["operation"]) not in groundable_pairs:
-                # e.g. the datetime slot: no grounding variant can serve it, so it would miss every attempt.
                 want_grounding = False
         elif want_discrimination:
             forced = (
@@ -677,7 +665,6 @@ def _run_generation(config: GeneratorConfig) -> dict[str, Any]:
                 ),
                 casing_counts=casing_counts,
             )
-            # Row-level rejections are retried like generator rejections, so a real-home row is not lost to them.
             if row is not None:
                 reason = _row_rejection(row)
                 if reason is None:
@@ -907,9 +894,21 @@ def run_build(config: GeneratorConfig) -> dict[str, Any]:
     tmp = Path(tempfile.mkdtemp(prefix="sayso_gen_"))
     try:
         result = run_generation(config)
+        rows = result["rows"]
+        if config.prompt_format == "compact":
+            from generators.context import emit_compact_row
+            from generators.manifest import dataset_hash
+            from generators.validation import validate_emitted_row
+
+            rows = [emit_compact_row(row) for row in rows]
+            for row in rows:
+                reason = validate_emitted_row(row)
+                if reason:
+                    raise RuntimeError(f"compact contract gate failed: {reason}")
+            result["manifest"]["dataset_hash"] = dataset_hash(rows)
         data = tmp / "dataset.jsonl"
         manifest = tmp / "manifest.json"
-        write_jsonl(data, result["rows"])
+        write_jsonl(data, rows)
         from generators.manifest import write_manifest as write_canonical_manifest
 
         write_canonical_manifest(manifest, result["manifest"])

@@ -158,7 +158,7 @@ CAPABILITIES: dict[str, CapabilitySpec] = {
         _capability("covers", 1, "cover", "blind", (
             _op("open", "HassTurnOn"),
             _op("close", "HassTurnOff"),
-            _blocked("set_position", "no position tool in Assist schema"),
+            _op("set_position", "HassSetPosition"),
             _QUERY,
         )),
         _capability("locks", 1, "lock", "door", (

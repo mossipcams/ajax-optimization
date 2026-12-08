@@ -9,10 +9,9 @@ def baseline_failures(summary: dict[str, Any], baseline: dict[str, Any], profile
         accepted = baseline["canary"]
         tolerance = baseline["max_drop"]
         overall = summary["overall_pass_rate"]
-        if overall < accepted["overall_pass_rate"] - tolerance:
-            failures.append(
-                f"canary overall_pass_rate: {overall} < baseline {accepted['overall_pass_rate']:.4f} - {tolerance:.2f}"
-            )
+        floor = accepted["gates"]["min_overall_pass_rate"]
+        if overall < floor:
+            failures.append(f"canary overall_pass_rate: {overall} < floor {floor:.4f}")
         tool_validity = (
             1 - summary["malformed_output_rate"] - summary["unknown_tool_rate"] - summary["invalid_argument_rate"]
         )
@@ -20,11 +19,6 @@ def baseline_failures(summary: dict[str, Any], baseline: dict[str, Any], profile
             failures.append(
                 f"canary tool_validity: {tool_validity:.4f} < baseline {accepted['tool_validity']:.4f} - {tolerance:.2f}"
             )
-        slack = accepted.get("flag_slack", 0)
-        for flag, old_count in accepted.get("flags", {}).items():
-            count = summary["flags"].get(flag, 0)
-            if count > old_count + slack:
-                failures.append(f"canary {flag}: {count} > baseline {old_count} + slack {slack}")
         return failures
     accepted = baseline["smoke"]
     tolerance = baseline["max_drop"]

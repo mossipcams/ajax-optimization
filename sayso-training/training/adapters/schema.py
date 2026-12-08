@@ -54,9 +54,12 @@ TRAINING_TOOL_DEVICE_TYPE_TIERS: dict[str, frozenset[str]] = {
             "HassUnpauseTimer",
         }
     ),
+    "cover": frozenset({"HassSetPosition"}),
 }
 
-V1_TOOL_DEVICE_TYPE_TIERS = TRAINING_TOOL_DEVICE_TYPE_TIERS
+V1_TOOL_DEVICE_TYPE_TIERS = {
+    name: names for name, names in TRAINING_TOOL_DEVICE_TYPE_TIERS.items() if name != "cover"
+}
 
 LEGACY_ARGUMENT_KEYS: frozenset[str] = frozenset(
     {
@@ -107,9 +110,9 @@ def _validated_tools(schema: dict[str, Any], label: str) -> tuple[dict[str, Any]
     return tuple(tools)
 
 
-def _assert_tiers_cover(allowed: frozenset[str]) -> None:
+def _assert_tiers_cover(allowed: frozenset[str], tiers: dict[str, frozenset[str]]) -> None:
     tiered: set[str] = set()
-    for names in TRAINING_TOOL_DEVICE_TYPE_TIERS.values():
+    for names in tiers.values():
         if overlap := tiered & set(names):
             raise ValueError(f"tool tier overlap: {sorted(overlap)}")
         tiered.update(names)
@@ -161,15 +164,16 @@ def v2_tool_device_type_tiers() -> dict[str, frozenset[str]]:
     return TRAINING_TOOL_DEVICE_TYPE_TIERS
 
 
-v1_tool_device_type_tiers = v2_tool_device_type_tiers
+def v1_tool_device_type_tiers() -> dict[str, frozenset[str]]:
+    return V1_TOOL_DEVICE_TYPE_TIERS
 
 
 def assert_v2_tiers_cover_catalog() -> None:
-    _assert_tiers_cover(ALLOWED_HASS_TOOLS)
+    _assert_tiers_cover(ALLOWED_HASS_TOOLS, TRAINING_TOOL_DEVICE_TYPE_TIERS)
 
 
 def assert_v1_tiers_cover_catalog() -> None:
-    _assert_tiers_cover(v1_tool_names())
+    _assert_tiers_cover(v1_tool_names(), V1_TOOL_DEVICE_TYPE_TIERS)
 
 
 def v2_openai_tools() -> list[dict[str, Any]]:

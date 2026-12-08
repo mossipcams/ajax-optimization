@@ -70,9 +70,10 @@ def _number_variant(match: re.Match[str]) -> str:
     token = match.group(1)
     value = int(token)
     words = _int_to_words(value)
+    suffix = match.group(2) or ""
     if words:
-        return words
-    return token
+        return words + (" percent" if suffix else "")
+    return token + suffix
 
 
 def _word_number_variant(match: re.Match[str]) -> str:
@@ -149,7 +150,7 @@ def _corruption_pool() -> tuple[tuple[re.Pattern[str], "str | Callable[[re.Match
         (_device_noun("thermostat"), "thermastat", "transposed_thermostat"),
         (_device_noun("plug"), "prug", "phonetic_plug"),
         (re.compile(r"\bthe\b", re.I), "", "dropped_article"),
-        (re.compile(r"\b(\d{1,3})\b"), _number_variant, "number_variant"),
+        (re.compile(r"\b(\d{1,3})(?:(%)|\b)"), _number_variant, "number_variant"),
         (
             re.compile(
                 r"\b("

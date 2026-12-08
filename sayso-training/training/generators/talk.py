@@ -189,6 +189,33 @@ _MEDIA_CHATTER_SENTENCES = (
     "the theater is having a long run of that old comedy through may"
 )
 _MEDIA_CHATTER_SHARE = 0.15
+_DEVICE_NARRATION_SHARE = 0.25
+_DEVICE_NARRATION_SENTENCES = (
+    "we had the lights off when the movie began and the kids were asleep",
+    "the lights in the den were still on when we got home from the show",
+    "the tv in the den was way too loud last night for the whole street",
+    "the tv cut out right in the middle of the big game and nobody knew why",
+    "the lights went out during the storm and came back about an hour later",
+    "my brother left the tv on all weekend and it never got shut down",
+    "grandma had the tv going the whole time we were visiting",
+    "the speaker in the garage buzzed all night and kept us up",
+    "the fan in the bedroom ran until morning and nobody noticed",
+    "did you hear that tv upstairs last night it was so loud",
+    "was that the tv or the neighbors last night, it was really loud",
+    "did the tv wake the baby up last night",
+    "were the lights on when you got home from the game",
+    "the lights were already off by the time the credits rolled",
+    "the tv was on the whole time and nobody actually watched it",
+    "I left the lights on in the hallway again, sorry about that",
+    "we watched the whole movie with the lights all the way down",
+    "the porch light stayed on all night and drove the neighbors crazy",
+    "that tv in the kitchen never went off last week",
+    "the lights on the stage were so bright we could not see anyone",
+    "the den speaker made that crackling noise during the whole movie",
+    "the bedroom fan clicked off by itself around midnight",
+    "the tv went black in the middle of the final scene",
+    "the lights in the basement blinked twice and then went dark",
+)
 _TALK_GARBLE_LEADS = (
     "so", "and", "oh", "like", "the uh", "hang on", "um", "okay", "and then", "so yeah",
     "hm and", "and the uh",
@@ -259,10 +286,18 @@ def _junk_filler_text(rng: random.Random) -> str:
     )
 
 
+def _device_narration(rng: random.Random) -> str:
+    text = f"{rng.choice(_TALK_NARRATIVE_OPENERS)}{rng.choice(_DEVICE_NARRATION_SENTENCES)}{rng.choice(('', '.'))}"
+    return text[:1].upper() + text[1:]
+
+
 def _junk_conversation_sentence(rng: random.Random) -> str:
     # Media chatter lives in its own pool so _chatter_filler never wraps a command with it.
-    if rng.random() < _MEDIA_CHATTER_SHARE:
+    roll = rng.random()
+    if roll < _MEDIA_CHATTER_SHARE:
         return rng.choice(_MEDIA_CHATTER_SENTENCES)
+    if roll < _MEDIA_CHATTER_SHARE + _DEVICE_NARRATION_SHARE:
+        return _device_narration(rng)
     return _conversational_sentence(rng)
 
 

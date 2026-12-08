@@ -55,6 +55,7 @@ class GeneratorConfig:
     grounding_rate: float = 0.0
     discrimination_rate: float = 0.0
     bare_name_rate: float = 0.0
+    switch_spoken_as_light_rate: float = 0.0
     area_distribution_path: Path | None = None
     min_positive_per_operation: int = 1
     min_positive_per_tool: int = 1
@@ -70,6 +71,7 @@ class GeneratorConfig:
     wording_pile: dict[str, Any] | None = None
     pair_rates: dict[str, float] = field(default_factory=dict)
     ordinary_ops: tuple[tuple[str, str], ...] = ()
+    prompt_format: str = "sayso"
 
     def __post_init__(self) -> None:
         if self.synthetic_only:
@@ -85,6 +87,7 @@ class GeneratorConfig:
             "grounding_rate",
             "discrimination_rate",
             "bare_name_rate",
+            "switch_spoken_as_light_rate",
             "stt_log_rate",
             "min_behavior_share",
         ):
@@ -107,6 +110,9 @@ class GeneratorConfig:
             for cap_name, op_name in self.ordinary_ops:
                 if cap_name not in CAPABILITIES or op_name not in _action_ops(CAPABILITIES[cap_name]):
                     raise ValueError(f"unknown ordinary_op {cap_name}.{op_name}")
+        from generators.context import set_prompt_format
+
+        set_prompt_format(self.prompt_format)
         from generators.utterances import set_wording_pile
 
         if self.wording_pile is None:
@@ -211,6 +217,7 @@ class GeneratorConfig:
             grounding_rate=float(raw.get("grounding", {}).get("rate", 0.0)),
             discrimination_rate=float(raw.get("discrimination", {}).get("rate", 0.0)),
             bare_name_rate=float(gen.get("bare_name_rate", 0.0)),
+            switch_spoken_as_light_rate=float(raw.get("switch_spoken_as_light", {}).get("rate", 0.0)),
             area_distribution_path=area_distribution_path,
             recipe_count=int(raw.get("count", 0)),
             min_positive_per_operation=int(coverage.get("min_positive_per_operation", 1)),
@@ -225,6 +232,7 @@ class GeneratorConfig:
             wording_pile=wording_pile,
             pair_rates={str(k): float(v) for k, v in (raw.get("pairs") or {}).items()},
             ordinary_ops=ordinary_ops,
+            prompt_format=str(raw.get("prompt_format", "sayso")),
         )
 
     def recipe_hash(self) -> str:
@@ -252,6 +260,7 @@ class GeneratorConfig:
             "grounding_rate": self.grounding_rate,
             "discrimination_rate": self.discrimination_rate,
             "bare_name_rate": self.bare_name_rate,
+            "switch_spoken_as_light_rate": self.switch_spoken_as_light_rate,
             "area_distribution_path": str(self.area_distribution_path)
             if self.area_distribution_path
             else None,
@@ -274,4 +283,6 @@ class GeneratorConfig:
             data["pair_rates"] = self.pair_rates
         if self.ordinary_ops:
             data["ordinary_ops"] = [f"{cap}.{op}" for cap, op in self.ordinary_ops]
+        if self.prompt_format != "sayso":
+            data["prompt_format"] = self.prompt_format
         return data

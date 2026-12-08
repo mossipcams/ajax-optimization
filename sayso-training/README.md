@@ -110,6 +110,71 @@ deploying either. The parent's 4-slot/128k KV constraints apply to serving.
 constants in the submodule checkout. Publishing therefore leaves that checkout
 dirty for a separate upstream review; it does not update the recorded gitlink.
 
+## home-llm eval harness
+
+`scripts/homellm_eval.py` runs the SaySo promotion suite through
+[acon96/home-llm](https://github.com/acon96/home-llm)'s prompt construction and tool-call
+format (pinned to commit `83531a95fc4beecec9c38c996a9b033426691802`, `home-functiongemma`
+preset) against any OpenAI-compatible `--base-url`, then scores the results with the
+existing SaySo scorer. Serve a model with llama-server and point the harness at it:
+
+```bash
+# acon96/Home-FunctionGemma-270m GGUF: the GGUF embeds the FunctionGemma chat template
+llama-server -m Home-FunctionGemma-270m.q4_0.gguf --jinja --port 8080
+
+# SaySo champion (SaySo LFM v18 350M Q4_K_M,
+# /srv/llm/lfm/runs/sayso-promotion/SaySo-LFM-v18-350M-Q4_K_M.gguf): trained on the
+# native SaySo prompt, not the home-llm format, so it emits non-home-llm text here
+llama-server -m SaySo-LFM-v18-350M-Q4_K_M.gguf --jinja --port 8080
+
+python scripts/homellm_eval.py --base-url http://127.0.0.1:8080/v1 --model <model-id> \
+  --label home-functiongemma-270m --out /tmp/homellm-eval.json
+python scripts/homellm_eval.py --dry-run --limit 3
+```
+
+`--dry-run` renders the home-llm-format system prompt, user turn, and OAI tool list for
+the first N cases without calling a server. The output JSON records the home-llm SHA,
+model label, per-case raw model text and parsed tool calls, scorer outcomes, and every
+deviation from home-llm behavior. To build a fresh GGUF from the champion checkpoint
+(`/srv/llm/lfm/runs/sayso-promotion/v350m-v18-merged-full/final`), run llama.cpp's
+`convert_hf_to_gguf.py` in the trainer container, then
+`python training/scripts/export_gguf.py <f16.gguf> <out.gguf> --quant Q4_K_M`.
+
+### home-llm retrain (v18)
+
+Retraining the v18 champion on the home-llm prompt format exports training views with
+`training/scripts/export_llamafactory_view.py --config training/configs/render_homellm_v18.yaml`
+(`prompt_format: homellm` renders the home-llm system prompt, plain tool names, and
+`strict: true` tool schemas). The champion v18 recipe retrain used `--merge-views
+--accum 18 --cutoff 8320`: one home-llm row is 8250 tokens, so the cutoff must cover
+the longest row.
+
+Artifact: `/srv/llm/lfm/runs/sayso-promotion/SaySo-LFM-v18-homellm-350M-Q4_K_M.gguf`
+(run dir `v350m-v18-homellm-merged-full`), measured on the 530-case promotion suite
+with the SaySo scorer, Q4_K_M on llama.cpp b13024 Vulkan.
+
+On the home-llm harness at temp 0.1: Home-FunctionGemma-270m Q8_0 scored 66/530,
+SaySo LFM v18 untrained on the format 104/530, and v18 retrained on the home-llm
+format 424/530. Matched at temp 0: the native v18 champion on its own SaySo prompt
+(`evals.cli` endpoint) scored 394/530 versus 423/530 for the home-llm retrain (57
+wins, 28 losses); scorer flags and tool-contract checks decide no case in either
+run. Mapping plain tool names for native (as the harness does) gives 401 (+7, all
+script calls); excluding script and unavailable cases gives 385 vs 404. One training
+seed per format. The home-llm format has no satellite area: 8 wrong_target_area
+flags vs 0 for native.
+
+### Compact prompt contract (generator)
+
+`GENERATION_CONFIG` points at `training/configs/generation/full_sft_v18_compact.yaml`
+(`prompt_format: compact`). The generator renders SaySo's compact prompt natively
+(`sayso_contract.compact_prompt`) from the structured home and emits plain tool names, so
+`./sayso generate` produces compact rows without a conversion step. The label gates read the
+compact device list and area block, and `validate_emitted_row` checks the emitted rows
+against `ALLOWED_HASS_TOOLS`. Sayso-format configs (`prompt_format` absent or `sayso`) are
+unchanged. Invariant 18 in [docs/PIPELINE.md](docs/PIPELINE.md) records the contract.
+`training/compact_format.py` and the `prompt_format: compact` export hook stay for the in-flight
+provenance of `render_compact_v18.yaml`; do not pass that render config to a compact corpus.
+
 ## Generation gates and snapshot backup
 
 `./sayso generate` snapshots the working tree to `refs/sayso/snapshots/<tree>` and runs the fast

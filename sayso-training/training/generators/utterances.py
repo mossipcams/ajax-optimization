@@ -33,6 +33,20 @@ _CONVERSATIONAL = (
 )
 
 
+_QUESTION_OPENER = re.compile(r"^(?:what|how|is|are|which|when|where|who|do|does|did|will|can|could)\b", re.IGNORECASE)
+
+
+def is_question_request(text: str) -> bool:
+    return bool(_QUESTION_OPENER.match(text.strip())) or text.rstrip().endswith("?")
+
+
+_POLITE_OPENER = re.compile(r"^(?:could you|can you|would you|please)\b", re.IGNORECASE)
+
+
+def _opens_with_wrapper(text: str) -> bool:
+    return bool(_POLITE_OPENER.match(text.strip())) or is_question_request(text)
+
+
 def vary_training_utterance(text: str, rng: random.Random) -> str:
     text = text[:1].lower() + text[1:]
     if re.match(r"^(how|is|are|does|do|did|which)\b", text) or text.endswith("?"):
@@ -43,7 +57,7 @@ def vary_training_utterance(text: str, rng: random.Random) -> str:
         patterns = (
             (r"turn on (.+)", ("turn on {0}", "turn {0} on", "switch {0} on", "switch on {0}")),
             (r"turn off (.+)", ("turn off {0}", "turn {0} off", "switch {0} off", "switch off {0}")),
-            (r"set (.+) brightness to (.+) percent", ("set {0} brightness to {1} percent", "dim {0} to {1} percent", "set {0} to {1} percent brightness")),
+            (r"set (.+) brightness to (.+) percent", ("set {0} brightness to {1} percent", "dim {0} to {1} percent", "set {0} to {1} percent brightness", "set {0} brightness to {1}%", "dim {0} to {1}%", "set {0} to {1}% brightness")),
             (r"set (.+) color to (.+)", ("set {0} color to {1}", "make {0} {1}", "change {0} to {1}")),
             (r"set (.+) color temperature to (\d+)(?: kelvin)?", ("set {0} color temperature to {1} kelvin", "set {0} to {1} kelvin")),
             (r"set (.+) temperature to (.+) degrees", ("set {0} temperature to {1} degrees", "set {0} to {1} degrees", "adjust {0} to {1} degrees")),
@@ -72,6 +86,8 @@ def vary_training_utterance(text: str, rng: random.Random) -> str:
             text = rng.choice(alternatives) + text[len(prefix):]
             break
     template = rng.choice(("{action}", "{action}", "{action}", "please {action}", "could you {action}?", "can you {action} for me?"))
+    if _opens_with_wrapper(text) and not re.match(r"^what(?: is|'s) ", text, re.IGNORECASE):
+        template = "{action}"
     if template != "{action}" and text.startswith(("what ", "what's ")):
         text = re.sub(r"^what(?: is|'s) ", "tell me ", text)
     return template.format(action=text)
@@ -83,13 +99,54 @@ def finalize_training_utterance(text: str, rng: random.Random, *, upper: bool | 
     return utterance[:1].upper() + utterance[1:] if (drawn if upper is None else upper) else utterance.lower()
 
 
+def _noun_pattern(noun: str) -> re.Pattern[str]:
+    words = ("tv", "television") if noun == "tv" else (noun,)
+    alternatives = "|".join(re.escape(word) for word in words)
+    return re.compile(rf"\b(?:{alternatives})(?:s|es)?\b")
+
+
+def _names_noun(entity: dict[str, Any], noun: str) -> bool:
+    from generators.gold import names_of
+
+    pattern = _noun_pattern(noun.casefold())
+    if any(pattern.search(name.casefold()) for name in names_of(entity)):
+        return True
+    return entity.get("capability") == "media_players" and (entity.get("device_class") or "").casefold() == noun.casefold()
+
+
+def names_other_device(home_entities: list[dict[str, Any]], target: dict[str, Any], phrase: str) -> bool:
+    from generators.gold import names_of
+
+    bare = phrase.casefold().removeprefix("the ")
+    return any(
+        bare in {name.casefold() for name in names_of(entity)}
+        for entity in home_entities
+        if entity.get("name") != target.get("name")
+    )
+
+
+def generic_wording_is_unique(
+    home_entities: list[dict[str, Any]], target: dict[str, Any], area: str, noun: str, phrase: str
+) -> bool:
+    if is_satellite(target) or names_other_device(home_entities, target, phrase):
+        return False
+    return not any(
+        entity.get("name") != target.get("name")
+        and entity.get("domain") == target.get("domain")
+        and (entity.get("area") or "").casefold() == area.casefold()
+        and _names_noun(entity, noun)
+        for entity in home_entities
+    )
+
+
 def apply_bare_media_room_phrasing(spec: dict[str, Any]) -> dict[str, Any]:
     if spec.get("spoken_targets") or spec.get("category") == "ambiguity":
         return spec
     expected = spec.get("expected") or {}
     if expected.get("kind") != "action":
         return spec
-    by_name = {entity["name"]: entity for entity in spec.get("home", {}).get("entities", [])}
+    home_entities = spec.get("home", {}).get("entities", [])
+    by_name = {entity["name"]: entity for entity in home_entities}
     seed = str(spec.get("candidate_id") or spec.get("semantic_id") or spec.get("seed", 0))
     rng = random.Random(zlib.crc32(seed.encode()))
     spoken = dict(spec.get("spoken_targets") or {})
@@ -103,7 +160,9 @@ def apply_bare_media_room_phrasing(spec: dict[str, Any]) -> dict[str, Any]:
         if rng.random() >= 0.55:
             continue
         noun = (entity.get("device_class") or "tv").casefold()
-        spoken[name] = f"the {area.casefold()} {noun}"
+        phrase = f"the {area.casefold()} {noun}"
+        if generic_wording_is_unique(home_entities, entity, area, noun, phrase):
+            spoken[name] = phrase
     if spoken != (spec.get("spoken_targets") or {}):
         spec["spoken_targets"] = spoken
     return spec
@@ -116,15 +175,31 @@ def apply_generic_wording(spec: dict[str, Any]) -> dict[str, Any]:
     if capability in (None, "timers") or not spec.get("target_names"):
         return spec
     area = (spec.get("request_intent") or {}).get("area") or spec["home"]["sayso_entity_area"]
-    by_name = {entity["name"]: entity for entity in spec.get("home", {}).get("entities", [])}
+    home_entities = spec["home"].get("entities", [])
+    by_name = {entity["name"]: entity for entity in home_entities}
     default_noun = _ENTITY_TEMPLATES[capability][0].lower()
+    single_target = (spec.get("expected") or {}).get("kind") != "no_action"
+    intent_name = (spec.get("request_intent") or {}).get("name")
     spoken = {}
     for name in spec["target_names"]:
-        device_class = (by_name.get(name) or {}).get("device_class")
-        noun = (spec.get("request_intent") or {}).get("name") or (
+        entity = by_name.get(name) or {}
+        device_class = entity.get("device_class")
+        generic_noun = (
             device_class if capability == "media_players" and device_class else default_noun
         )
-        spoken[name] = f"the {area} {noun}"
+        if not single_target:
+            spoken[name] = f"the {area} {intent_name or generic_noun}"
+            continue
+        if not entity:
+            continue
+        generic_phrase = f"the {area} {generic_noun}"
+        if generic_wording_is_unique(home_entities, entity, area, generic_noun, generic_phrase):
+            spoken[name] = generic_phrase
+            continue
+        if intent_name:
+            specific_phrase = f"the {area} {intent_name}"
+            if generic_wording_is_unique(home_entities, entity, area, intent_name, specific_phrase):
+                spoken[name] = specific_phrase
     spec["spoken_targets"] = spoken
     return spec
 
@@ -179,6 +254,12 @@ def request_seed_from_spec(spec: dict[str, Any]) -> str:
             target = spec["spoken_targets"][canonical]
         elif canonical in spec.get("target_names", []):
             target = canonical
+        shut_off = _timer_shut_off_phrasing(call, target, f"{seed_key}:{index}", len(expected.get("calls") or []) == 1)
+        if shut_off is not None:
+            if provenance is not None:
+                provenance.append({"source": "sayso_fallback", "intent": call["name"]})
+            phrases.append(shut_off)
+            continue
         room = _timer_room_phrasing(spec, call, f"{seed_key}:{index}")
         if room is not None:
             if provenance is not None:
@@ -366,6 +447,8 @@ _VACUUM_RETURN_TO_BASE = (
 
 _VACUUM_CLEAN_AREA = (
     "clean the {area} with {0}", "tell {0} to vacuum the {area}", "tell {0} to clean the {area}",
+    "have {0} clean the {area}", "have {0} vacuum the {area}", "get {0} to clean the {area}",
+    "send {0} to clean the {area}", "make {0} vacuum the {area}", "have {0} go clean the {area}",
 )
 
 _ROUTINE_ACTIONS = ("run my {0} routine", "start the {0} routine", "run the routine called {0}", "go ahead and kick off {0}", "turn on my {0} routine")
@@ -375,8 +458,8 @@ _FRACTION_WORDS: dict[int, str] = {25: "a quarter", 33: "a third", 50: "half"}
 _LEVEL_PHRASES: dict[str, dict[str, tuple[str, ...]]] = {
     "HassLightSet": {
         "word": ("set {0} brightness to {1}", "dim {0} to {1}"),
-        "down": ("dim {0} down to {1} percent", "bring {0} down to {1} percent"),
-        "up": ("bring {0} up to {1} percent", "raise {0} up to {1} percent"),
+        "down": ("dim {0} down to {1} percent", "bring {0} down to {1} percent", "dim {0} down to {1}%", "bring {0} down to {1}%", "set {0} to {1}%"),
+        "up": ("bring {0} up to {1} percent", "raise {0} up to {1} percent", "bring {0} up to {1}%", "raise {0} up to {1}%", "set {0} to {1}%"),
     },
     "HassFanSetSpeed": {
         "word": ("set {0} speed to {1}", "set {0} to {1} speed"),
@@ -407,6 +490,13 @@ _HALF_DURATION_PHRASES: tuple[tuple[dict[str, int], tuple[str, ...]], ...] = (
 )
 
 _HALF_TIMER_PHRASES = ("start a timer for {half}", "set a timer for {half}")
+_TIMER_SHUT_OFF_PHRASES = (
+    "make sure the timer shut off",
+    "make sure the timer shuts off",
+    "make sure the timer is off",
+    "make sure the timer got shut off",
+)
+_TIMER_SHUT_OFF_SHARE = 0.5
 
 _SPOKEN_PLURALS = {"switch": "outlets", "climate": "thermostats", "cover": "blinds",
                    "media_player": "TVs", "device_class": "devices"}
@@ -441,6 +531,15 @@ _TIMER_ROOM_PHRASES = (
     "set a {delta} timer in the {area}",
     "start a {delta} timer in the {area}",
 )
+
+
+def _timer_shut_off_phrasing(call: dict[str, Any], target: str, seed: str, lone: bool) -> str | None:
+    if not lone or target or call["name"] != "HassCancelTimer" or call.get("arguments"):
+        return None
+    rng = random.Random(zlib.crc32(f"timer-shut-off:{seed}".encode()))
+    if rng.random() >= _TIMER_SHUT_OFF_SHARE:
+        return None
+    return rng.choice(_TIMER_SHUT_OFF_PHRASES)
 
 
 def _timer_room_phrasing(spec: dict[str, Any], call: dict[str, Any], seed: str) -> str | None:
@@ -594,6 +693,26 @@ def _routine_phrasing(spec: dict[str, Any], call: dict[str, Any], seed: str) -> 
 
 
 def _phrase_for_call(target: str, call: dict[str, Any], seed: str = "", provenance=None, half_durations: bool = True) -> str:
+    if call["name"] == "HassSetPosition":
+        arguments = call.get("arguments") or {}
+        position = arguments.get("position")
+        entity_name = (target or "").removeprefix("the ").strip()
+        if isinstance(position, int) and not isinstance(position, bool) and entity_name:
+            rng = random.Random(zlib.crc32(f"position:{seed}".encode()))
+            if position == 50:
+                return rng.choice((
+                    f"set {entity_name} halfway",
+                    f"move {entity_name} halfway",
+                    f"open {entity_name} halfway",
+                ))
+            return rng.choice((
+                f"set {entity_name} to {position} percent",
+                f"set {entity_name} to {position}%",
+                f"move {entity_name} to {position}%",
+                f"move {entity_name} to {position} percent",
+                f"open {entity_name} to {position}%",
+                f"close {entity_name} to {position} percent",
+            ))
     if call["name"] == "HassVacuumStart" and target:
         rng = random.Random(zlib.crc32(f"vacuum:{seed}".encode()))
         if rng.random() < 0.6:
@@ -664,7 +783,8 @@ def _phrase_for_call(target: str, call: dict[str, Any], seed: str = "", provenan
     if name == "HassLightSet":
         settings = []
         if "brightness" in arguments:
-            settings.append(f"brightness to {arguments['brightness']} percent")
+            pct = f"{arguments['brightness']}%" if zlib.crc32(f"brightness-pct:{seed}".encode()) % 2 == 0 else f"{arguments['brightness']} percent"
+            settings.append(f"brightness to {pct}")
         if "color" in arguments:
             settings.append(f"color to {arguments['color']}")
         if "temperature" in arguments:
@@ -800,6 +920,8 @@ def expand_utterance(spec: dict[str, Any]) -> str:
         return spec["request_hint"]
     if category == "conversational":
         action = request_seed_from_spec(spec)
+        if _opens_with_wrapper(action):
+            return action[:1].upper() + action[1:]
         index = zlib.crc32(str(spec.get("candidate_id", "")).encode()) % len(_CONVERSATIONAL)
         template = _CONVERSATIONAL[index]
         return template.format(action=action)

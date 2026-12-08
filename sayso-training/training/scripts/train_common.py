@@ -45,6 +45,7 @@ def build_manifest(args, training_args: dict, data_sha256: str, *, backend: str,
         "backend": backend,
         "mode": "canary" if args.canary else "full",
         "stop_at_step": args.stop_at_step,
+        "seed": getattr(args, "seed", SEED),
         "trainer_sha256": trainer_sha256,
         "train_common_sha256": sha256(__file__),
         "base_model": args.model,
@@ -91,7 +92,7 @@ def recipe(args, evaluating: bool) -> dict:
         "save_total_limit": None,
         "save_only_model": True,
         "report_to": "none",
-        "seed": SEED,
+        "seed": getattr(args, "seed", SEED),
     }
 
 
@@ -112,6 +113,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--stop-at-step", type=int, default=0,
                         help="stop after this optimizer step without shortening the LR schedule")
     parser.add_argument("--promotion-record", help="Required promotion metadata for full training")
+    parser.add_argument("--seed", type=int, default=SEED)
     return parser
 
 

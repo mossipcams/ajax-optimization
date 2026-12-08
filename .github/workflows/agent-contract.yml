@@ -1,0 +1,50 @@
+name: agent-contract
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+
+permissions:
+  contents: read
+
+jobs:
+  contract:
+    name: agent contract checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.15"
+
+      - name: No comments in changed .py and .sh files
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          mapfile -t files < <(git diff --name-only --diff-filter=AM "origin/${BASE_REF}...HEAD" -- '*.py' '*.sh')
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "No added or modified .py or .sh files."
+            exit 0
+          fi
+          python3 checks/no_comments.py "${files[@]}"
+
+      - name: No AI attribution in commit messages
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: python3 checks/attribution.py --range "origin/${BASE_REF}..HEAD"
+
+      - name: No AI attribution in PR body
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: printf '%s\n' "$PR_BODY" | python3 checks/attribution.py --stdin
+
+      - name: Secret scan
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

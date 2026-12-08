@@ -791,14 +791,23 @@ def test_blocked_media_operations_generate_refusals_not_exceptions():
         assert requests, operation
 
 
-def test_unavailable_request_templates_cover_new_media_and_cover_operations():
+def test_unavailable_request_templates_cover_new_media_operations():
     from generators.scenarios.unavailable import _UNAVAILABLE_REQUESTS
 
-    for key in (("media_players", "navigate"), ("media_players", "launch_app"), ("covers", "set_position")):
+    for key in (("media_players", "navigate"), ("media_players", "launch_app")):
         templates = _UNAVAILABLE_REQUESTS[key]
         assert isinstance(templates, tuple) and len(templates) >= 2, key
-    assert "halfway" in " ".join(_UNAVAILABLE_REQUESTS[("covers", "set_position")])
-    assert any("30 percent" in t for t in _UNAVAILABLE_REQUESTS[("covers", "set_position")])
+
+
+def test_cover_set_position_is_settable_not_refused():
+    from generators.capability_registry import SupportLevel, operation_spec
+    from generators.scenarios.unavailable import _UNAVAILABLE_REQUESTS
+
+    spec = operation_spec("covers", "set_position")
+    assert spec is not None
+    assert spec.support == SupportLevel.SUPPORTED
+    assert spec.tool_name == "HassSetPosition"
+    assert ("covers", "set_position") not in _UNAVAILABLE_REQUESTS
 
 
 def test_unavailable_request_templates_never_match_eval_utterances():

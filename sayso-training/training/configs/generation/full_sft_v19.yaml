@@ -97,6 +97,9 @@ grounding:
 discrimination:
   rate: 0.015
 
+switch_spoken_as_light:
+  rate: 0.005
+
 coverage:
   min_positive_per_operation: 40
   min_positive_per_tool: 100

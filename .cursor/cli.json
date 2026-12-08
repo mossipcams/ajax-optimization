@@ -1,0 +1,9 @@
+{
+  "permissions": {
+    "deny": [
+      "Shell(git push --force)",
+      "Shell(git push -f)",
+      "Shell(git push --force-with-lease)"
+    ]
+  }
+}

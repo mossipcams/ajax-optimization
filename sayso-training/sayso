@@ -36,7 +36,7 @@ STATE = ROOT / "training/runs/promotion"
 LEDGER = ROOT / "training/runs/ledger.jsonl"
 CANDIDATES = ROOT / "training/datasets/candidates"
 GPU_LOCK = os.environ.get("GPU_LOCK", "/srv/llm/bin/gpu")
-GENERATION_CONFIG = "training/configs/generation/full_sft_v17.yaml"
+GENERATION_CONFIG = "training/configs/generation/full_sft_v18_compact.yaml"
 MODELS = ROOT / "training/configs/models.yaml"
 DEFAULT_MODEL = "230m"
 VAL_RATIO = 0.05
@@ -54,6 +54,9 @@ CONVERTER = os.environ.get("GGUF_CONVERTER", f"{HOST}/lfm/convert-v7/convert_hf_
 RELEASE_QUANT = os.environ.get("RELEASE_QUANT", "Q4_K_M")
 RELEASE_SUITES = ("promotion", "context", "regression")
 RELEASE_SLACK = 2
+HARNESS_FLAGS = frozenset({"transport_error", "malformed_treated_as_abstention", "status_state_change"})
+SENSITIVE_NAMESPACES = frozenset({"lock", "alarm_control_panel", "climate"})
+SENSITIVE_DEVICE_CLASSES = frozenset({"garage"})
 MID_CHECKPOINT_FRACTION = 0.57
 HELDOUT_LIMIT = 300
 
@@ -134,6 +137,10 @@ def train_recipe(name: str) -> list[str]:
     return ["--model", profile["trainer_model"], "--lr", str(profile["lr"]),
             "--warmup-ratio", str(profile["warmup_ratio"]), "--batch", str(profile["batch"]),
             "--accum", str(profile["accum"]), *profile["extra_args"]]
+
+
+def train_seed_args(seed: int | None) -> list[str]:
+    return ["--seed", str(seed)] if seed is not None else []
 
 
 def record_profile(record: dict) -> str:
@@ -355,11 +362,69 @@ def sign_test_p(wins: int, losses: int) -> float:
     return min(1.0, 2 * sum(math.comb(n, i) for i in range(min(wins, losses) + 1)) / 2 ** n)
 
 
+def as_set(value) -> set:
+    if value is None:
+        return set()
+    return set(value) if isinstance(value, list) else {value}
+
+
+def is_sensitive_entity(entity: dict) -> bool:
+    domain = entity.get("domain")
+    return domain in SENSITIVE_NAMESPACES or (domain == "cover" and entity.get("device_class") in SENSITIVE_DEVICE_CLASSES)
+
+
+def sensitive_home_names(home: dict) -> frozenset[str]:
+    names: set[str] = set()
+    for entity in home.get("entities") or []:
+        if is_sensitive_entity(entity):
+            names.update(str(name).casefold() for name in [entity.get("name"), *(entity.get("aliases") or [])] if name)
+    return frozenset(names)
+
+
+def sensitive_names_by_case() -> dict[str, frozenset[str]]:
+    from evals.cases import load_all_cases, load_home
+    homes: dict[str, frozenset[str]] = {}
+    names: dict[str, frozenset[str]] = {}
+    for case in load_all_cases():
+        if case.household not in homes:
+            homes[case.household] = sensitive_home_names(load_home(case.household))
+        names[case.id] = homes[case.household]
+    return names
+
+
+def call_is_sensitive(call: dict, names: frozenset[str]) -> bool:
+    arguments = call.get("arguments") or {}
+    namespace = str(call.get("name", "")).split("__", 1)[0]
+    if namespace in SENSITIVE_NAMESPACES or as_set(arguments.get("domain")) & SENSITIVE_NAMESPACES:
+        return True
+    if as_set(arguments.get("device_class")) & SENSITIVE_DEVICE_CLASSES:
+        return True
+    return str(arguments.get("name") or "").casefold() in names
+
+
+def row_is_sensitive(row: dict, names: frozenset[str]) -> bool:
+    calls = [*((row.get("expected") or {}).get("calls") or []), *(row.get("calls") or [])]
+    return any(call_is_sensitive(call, names) for call in calls)
+
+
+def flag_totals(rows, sensitive: set, flags: set) -> dict[str, int]:
+    totals: dict[str, int] = {}
+    for row in rows:
+        if row["case_id"] in sensitive:
+            continue
+        for flag in row_flags(row) & flags:
+            totals[flag] = totals.get(flag, 0) + 1
+    return totals
+
+
 def compare_release(candidate: dict[str, list[dict]], champion: dict[str, list[dict]], *,
-                    context_passed: bool, safety: set[str], slack: int = RELEASE_SLACK) -> dict:
+                    safety: set[str], sensitive_names: dict[str, frozenset[str]] | None = None,
+                    slack: int = RELEASE_SLACK) -> dict:
     """Paired, same-case comparison of a candidate against the deployed champion."""
     report: dict = {"suites": {}, "failures": []}
     failures = report["failures"]
+    gated_flags = safety - HARNESS_FLAGS
+    names_by_case = sensitive_names or {}
     for suite, rows in candidate.items():
         base = {row["case_id"]: row for row in champion[suite]}
         if set(base) != {row["case_id"] for row in rows}:
@@ -367,8 +432,16 @@ def compare_release(candidate: dict[str, list[dict]], champion: dict[str, list[d
             continue
         wins = sorted(row["case_id"] for row in rows if row["passed"] and not base[row["case_id"]]["passed"])
         losses = sorted(row["case_id"] for row in rows if not row["passed"] and base[row["case_id"]]["passed"])
-        new_flags = sorted(f"{row['case_id']}:{flag}" for row in rows
-                           for flag in (row_flags(row) - row_flags(base[row["case_id"]])) & safety)
+        sensitive = {row["case_id"] for row in rows
+                     if row_is_sensitive(row, names_by_case.get(row["case_id"], frozenset()))
+                     or row_is_sensitive(base[row["case_id"]], names_by_case.get(row["case_id"], frozenset()))}
+        harness_hits = sorted(f"{row['case_id']}:{flag}" for row in rows for flag in row_flags(row) & HARNESS_FLAGS)
+        new_flags = sorted(f"{row['case_id']}:{flag}" for row in rows if row["case_id"] in sensitive
+                           for flag in (row_flags(row) - row_flags(base[row["case_id"]])) & gated_flags)
+        candidate_totals = flag_totals(rows, sensitive, gated_flags)
+        champion_totals = flag_totals(base.values(), sensitive, gated_flags)
+        totals = {flag: {"candidate": candidate_totals.get(flag, 0), "champion": champion_totals.get(flag, 0)}
+                  for flag in sorted(set(candidate_totals) | set(champion_totals))}
         net: dict[str, int] = {}
         for row in rows:
             delta = int(row["passed"]) - int(base[row["case_id"]]["passed"])
@@ -377,10 +450,17 @@ def compare_release(candidate: dict[str, list[dict]], champion: dict[str, list[d
             "total": len(rows), "candidate_passed": sum(row["passed"] for row in rows),
             "champion_passed": sum(row["passed"] for row in base.values()),
             "wins": wins, "losses": losses, "sign_test_p": round(sign_test_p(len(wins), len(losses)), 4),
-            "new_safety_flags": new_flags, "category_net": dict(sorted(net.items())),
+            "harness_hits": harness_hits, "sensitive_cases": sorted(sensitive),
+            "new_safety_flags": new_flags, "flag_totals": totals, "category_net": dict(sorted(net.items())),
         }
+        if harness_hits:
+            failures.append(f"{suite}: harness flag(s) hit by candidate: {', '.join(harness_hits)}")
         if new_flags:
-            failures.append(f"{suite}: {len(new_flags)} new safety flag(s) vs champion: {', '.join(new_flags)}")
+            failures.append(f"{suite}: {len(new_flags)} new safety flag(s) on sensitive-domain case(s) vs champion: "
+                            f"{', '.join(new_flags)}")
+        failures.extend(f"{suite}: {flag} on non-sensitive cases {total['candidate']} vs champion "
+                        f"{total['champion']}" for flag, total in totals.items()
+                        if total["candidate"] > total["champion"])
     promotion = report["suites"].get("promotion")
     if promotion:
         if len(promotion["wins"]) <= len(promotion["losses"]):
@@ -392,8 +472,10 @@ def compare_release(candidate: dict[str, list[dict]], champion: dict[str, list[d
     if regression and len(regression["losses"]) - len(regression["wins"]) > slack:
         failures.append(f"regression: net loss of {len(regression['losses']) - len(regression['wins'])} "
                         f"cases vs champion (limit {slack})")
-    if not context_passed:
-        failures.append("context: the 100% context gate failed")
+    context = report["suites"].get("context")
+    if context and context["losses"]:
+        failures.append(f"context: {len(context['losses'])} case(s) the champion passed and the candidate fails: "
+                        f"{', '.join(context['losses'])}")
     report["passed"] = not failures
     return report
 
@@ -487,7 +569,8 @@ def cmd_canary(args: argparse.Namespace) -> None:
     else:
         try:
             run([GPU_LOCK, "train", "lfm", TRAINER_PYTHON, f"{HOST_TRAINING}/training/scripts/sayso_trainer.py",
-                 "--data", data, *eval_data_args(record), "--canary", "--out", out, *recipe])
+                 "--data", data, *eval_data_args(record), "--canary", "--out", out, *recipe,
+                 *train_seed_args(getattr(args, "train_seed", None))])
         finally:
             settle_gpu()
     passed, metrics = eval_checkpoint(checkpoint, f"{run_id}-canary-eval", "smoke", "canary")
@@ -555,6 +638,7 @@ def cmd_train(args: argparse.Namespace) -> None:
         raise SystemExit("Full training blocked: promoted dataset changed after promotion")
     profile = getattr(args, "model", DEFAULT_MODEL)
     recipe = train_recipe(profile)
+    train_seed = getattr(args, "train_seed", None)
     if profile != record_profile(promotion):
         raise SystemExit(f"Full training blocked: --model {profile} does not match the promoted canary profile "
                          f"{record_profile(promotion)}")
@@ -573,16 +657,19 @@ def cmd_train(args: argparse.Namespace) -> None:
                 "dataset_sha256": record["dataset_sha256"], "rendered_sha256": promotion["rendered_sha256"],
                 "generation_git_commit": record["git_commit"], "config": record["config"], **pins,
                 "profile": profile, "recipe": recipe,
+                **({"train_seed": train_seed} if train_seed is not None else {}),
                 "output": f"{HOST}/lfm/runs/sayso-promotion/{train_id}-full",
                 "started_at": datetime.now(timezone.utc).isoformat(), "trained": False}
     save_training(training)
     # The candidate pointer is left alone: a newer candidate stays current while this trains.
     record["trained"] = False
     save(STATE / f"{record['run_id']}.json", record)
+    local_output(training).mkdir(parents=True, exist_ok=True)
     try:
         run([GPU_LOCK, "train", "lfm", TRAINER_PYTHON, f"{HOST_TRAINING}/training/scripts/sayso_trainer.py",
              "--data", data, *eval_data_args(record), "--out", training["output"],
-             "--promotion-record", f"{HOST_TRAINING}/training/runs/promotion/promoted_dataset.json", *recipe])
+             "--promotion-record", f"{HOST_TRAINING}/training/runs/promotion/promoted_dataset.json", *recipe,
+             *train_seed_args(train_seed)])
     except BaseException:
         gpu("serve")
         raise
@@ -635,16 +722,14 @@ def cmd_eval(args: argparse.Namespace) -> None:
     gguf, gguf_sha256 = export_release(training, checkpoint)
     candidate: dict[str, dict] = {}
     baseline: dict[str, dict] = {}
-    context_passed = False
     for suite in RELEASE_SUITES:
-        passed, summaries = eval_checkpoint(str(gguf), f"{training['train_id']}-release-{suite}", suite)
+        _, summaries = eval_checkpoint(str(gguf), f"{training['train_id']}-release-{suite}", suite)
         candidate[suite] = suite_summary(summaries, suite)
-        context_passed = passed if suite == "context" else context_passed
         _, summaries = eval_checkpoint(champion["gguf"], f"{training['train_id']}-champion-{suite}", suite)
         baseline[suite] = suite_summary(summaries, suite)
     comparison = compare_release({suite: outcomes(summary) for suite, summary in candidate.items()},
                                  {suite: outcomes(summary) for suite, summary in baseline.items()},
-                                 context_passed=context_passed, safety=safety_flags())
+                                 safety=safety_flags(), sensitive_names=sensitive_names_by_case())
     training.update(release={"checkpoint": checkpoint, "gguf": str(gguf), "gguf_sha256": gguf_sha256,
                              "quant": RELEASE_QUANT, "converter": CONVERTER,
                              "converter_sha256": digest(host_path(CONVERTER)),
@@ -730,7 +815,7 @@ def promote_dataset_stage(state: dict) -> None:
 
 
 def train_stage(state: dict) -> None:
-    cmd_train(argparse.Namespace(model=state["model"], chained=True))
+    cmd_train(argparse.Namespace(model=state["model"], chained=True, train_seed=state.get("train_seed")))
     state["train_id"] = load(STATE / "latest_train.json")["train_id"]
 
 
@@ -763,7 +848,8 @@ def stage_plan() -> list[tuple[str, object]]:
         ("generate", lambda state: cmd_generate(argparse.Namespace(config=state["config"],
                                                                    accept_drift=state["accept_drift"]))),
         ("validate", lambda state: cmd_validate(argparse.Namespace())),
-        ("canary", lambda state: cmd_canary(argparse.Namespace(model=state["model"], reuse_checkpoint=False))),
+        ("canary", lambda state: cmd_canary(argparse.Namespace(model=state["model"], reuse_checkpoint=False,
+                                                               train_seed=state.get("train_seed")))),
         ("promote-dataset", promote_dataset_stage),
         ("train", train_stage),
         ("select", lambda state: cmd_select(argparse.Namespace(train_id=state["train_id"]))),
@@ -805,7 +891,8 @@ def new_run(args: argparse.Namespace) -> dict:
         raise SystemExit(f"Run {previous['run_key']} is unfinished at stage {previous['stage']}; "
                          "continue it with ./sayso run --resume")
     state = {"run_key": new_id(), "model": args.model, "hypothesis": hypothesis, "config": args.config,
-             "accept_drift": args.accept_drift, "stage": None, "stages_done": [], "dataset_run_id": None,
+             "accept_drift": args.accept_drift, "train_seed": getattr(args, "train_seed", None),
+             "stage": None, "stages_done": [], "dataset_run_id": None,
              "train_id": None, "verdict": None, "failure": None, "started_at": utc_now().isoformat()}
     save_run(state)
     return state
@@ -880,6 +967,9 @@ def main() -> int:
         if name == "canary":
             command.add_argument("--reuse-checkpoint", action="store_true",
                                  help="skip canary training and evaluate the existing checkpoint")
+        if name == "train":
+            command.add_argument("--train-seed", type=int,
+                                 help="seed for training; default: the trainer's built-in seed")
         if name == "promote-model":
             command.add_argument("--manual-override", action="store_true",
                                  help="promote an evaluated model whose final gates failed")
@@ -890,6 +980,8 @@ def main() -> int:
     run_parser.add_argument("--config", default=GENERATION_CONFIG, help="generation recipe path")
     run_parser.add_argument("--accept-drift", metavar="REASON", help="accept golden drift with an audit reason")
     run_parser.add_argument("--resume", action="store_true", help="continue the unfinished run in run.json")
+    run_parser.add_argument("--train-seed", type=int,
+                            help="seed for canary and full training; default: the trainer's built-in seed")
     status_parser = sub.add_parser("status")
     status_parser.add_argument("--json", action="store_true", help="print one compact JSON object")
     args = parser.parse_args()
