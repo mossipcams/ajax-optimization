@@ -295,6 +295,11 @@ direction rather than proceeding.
     `compact_system_prompt` and `emit_compact_row` in `training/generators/context.py`, and
     `validate_emitted_row` in `training/generators/validation.py`.
 
+    Pipeline evals (canary, checkpoint selection and release) render the candidate with its generation
+    config's `prompt_format` and the champion with the champion record's `prompt_format` (default `sayso`).
+    `training_paths.configure()` registers the SaySo integration modules without Home Assistant, so eval
+    entry points can import `evals.runner`.
+
 ## Guard rails
 
 The checkable invariants above are enforced by `training/tests/test_pipeline_invariants.py`, which

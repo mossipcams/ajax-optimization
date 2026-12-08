@@ -1,9 +1,8 @@
 
 from __future__ import annotations
 
-import importlib.util
+import importlib
 import sys
-import types
 from pathlib import Path
 
 import pytest
@@ -16,51 +15,15 @@ for path in (str(TRAINING_ROOT), str(REPO_ROOT)):
     if path not in sys.path:
         sys.path.insert(0, path)
 
-
-def _stub_homeassistant() -> None:
-    if "homeassistant" in sys.modules:
-        return
-    ha = types.ModuleType("homeassistant")
-    sys.modules["homeassistant"] = ha
-    ha_const = types.ModuleType("homeassistant.const")
-    for name in (
-        "CONF_LLM_HASS_API",
-        "CONF_MODEL",
-        "CONF_PROMPT",
-        "CONF_API_KEY",
-        "CONF_URL",
-    ):
-        setattr(ha_const, name, name.lower())
-    sys.modules["homeassistant.const"] = ha_const
-    ha.const = ha_const
+from training_paths import SAYSO, register_sayso_integration
 
 
 def _preload_custom_components_sayso() -> None:
-    if "custom_components.sayso.completion" in sys.modules:
-        return
-    _stub_homeassistant()
-    components_root = REPO_ROOT / "vendor" / "SaySo" / "custom_components"
-    sayso_root = components_root / "sayso"
-    if not sayso_root.is_dir():
-        return
-    custom = types.ModuleType("custom_components")
-    custom.__path__ = [str(components_root)]
-    sys.modules["custom_components"] = custom
-    pkg = types.ModuleType("custom_components.sayso")
-    pkg.__path__ = [str(sayso_root)]
-    sys.modules["custom_components.sayso"] = pkg
+    register_sayso_integration()
+    sayso_root = SAYSO / "custom_components" / "sayso"
     for name in ("const", "exceptions", "lfm_parse", "area_context", "completion", "grounding", "name_resolver"):
-        path = sayso_root / f"{name}.py"
-        if not path.is_file():
-            continue
-        module_name = f"custom_components.sayso.{name}"
-        spec = importlib.util.spec_from_file_location(module_name, path)
-        if spec is None or spec.loader is None:
-            continue
-        module = importlib.util.module_from_spec(spec)
-        sys.modules[module_name] = module
-        setattr(pkg, name, module)
-        spec.loader.exec_module(module)
+        if (sayso_root / f"{name}.py").is_file():
+            importlib.import_module(f"custom_components.sayso.{name}")
 
 
 _preload_custom_components_sayso()

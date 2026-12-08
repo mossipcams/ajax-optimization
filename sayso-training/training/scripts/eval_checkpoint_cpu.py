@@ -13,6 +13,10 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
+from training_paths import configure
+
+configure()
+
 import evals.runner as runner
 from evals.adapters import InMemoryAdapter
 from evals.cases import SUITES_DIR, select_cases
@@ -32,8 +36,6 @@ def suite_cases(name: str):
 
 
 def embedded_template_transform():
-    # ponytail: lifted from the integration's source, not copied, so the eval can't drift from it;
-    # inference.py imports Home Assistant, so a plain import isn't possible here.
     path = ROOT / "custom_components/sayso/inference.py"
     tree = ast.parse(path.read_text(encoding="utf-8"))
     node = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_messages_for_embedded_template")
@@ -43,7 +45,6 @@ def embedded_template_transform():
 
 
 def gguf_predictor(path: str, threads: int):
-    """Mirror the integration's EmbeddedEngine: llama-cpp-python in-process, same template transform."""
     import llama_cpp
 
     llm = llama_cpp.Llama(model_path=path, n_ctx=8192, n_threads=threads, verbose=False)
@@ -85,7 +86,7 @@ def checkpoint_predictor(path: str, threads: int):
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description="Score a checkpoint or GGUF on CPU")
     parser.add_argument("checkpoint")
     parser.add_argument("--suite", choices=SUITES, default="smoke")
     parser.add_argument("--profile", choices=("checkpoint", "canary"), default="checkpoint")
@@ -93,6 +94,7 @@ def main() -> int:
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--baseline", type=Path, default=ROOT / "training/configs/training_baseline.json")
     parser.add_argument("--threads", type=int, default=4)
+    parser.add_argument("--prompt-format", choices=("sayso", "compact"), default="sayso")
     args = parser.parse_args()
 
     build = gguf_predictor if args.checkpoint.endswith(".gguf") else checkpoint_predictor
@@ -102,14 +104,15 @@ def main() -> int:
     baseline = json.loads(args.baseline.read_text(encoding="utf-8"))["eval"]
     failures: list[str] = []
     for label, cases in [(args.suite, suite_cases(args.suite)), *[(tag, select_cases(tag=tag)) for tag in args.tag]]:
-        results = runner.evaluate(cases, adapter)
+        results = runner.evaluate(cases, adapter, prompt_format=args.prompt_format)
         summary = summarize(results)
         dest = runner.write_run(
             cases=cases,
             results=results,
             adapter=adapter,
             suite=label if label in GATED_SUITES else None,
-            extra_metadata={"checkpoint": args.checkpoint, "gate_label": label, **runtime},
+            extra_metadata={"checkpoint": args.checkpoint, "gate_label": label,
+                            "prompt_format": args.prompt_format, **runtime},
         )
         print(f"{label}: {summary['passed']}/{summary['total']} passed -> {dest}")
         from evals.cases import load_gates
