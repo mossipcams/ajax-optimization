@@ -1,0 +1,974 @@
+diff --git a/src/main.cpp b/src/main.cpp
+index 6fe6139..4fd38c9 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -1849,6 +1849,7 @@ int main(int argc, char ** argv) {
+         scfg.default_top_p = serve_default_top_p;
+         scfg.default_min_p = serve_default_min_p;
+         scfg.default_top_k = serve_default_top_k;
++        if (const char * env_api_key = std::getenv("NIB_API_KEY")) scfg.api_key = env_api_key;
+ 
+         return run_http_server(eng, bpe, drafter_ptr, vision_ptr, scfg);
+     }
+diff --git a/src/server.cpp b/src/server.cpp
+index 28fa960..5aa2fdc 100644
+--- a/src/server.cpp
++++ b/src/server.cpp
+@@ -28,6 +28,7 @@
+ #include <filesystem>
+ #include <fstream>
+ #include <functional>
++#include <unordered_map>
+ #include <map>
+ #include <memory>
+ #include <mutex>
+@@ -529,6 +530,17 @@ static void send_http_response(int fd, int status, const char * status_text,
+     if (!body.empty()) (void)send_all(fd, body);
+ }
+ 
++static bool constant_time_equal(const std::string & a, const std::string & b) {
++    unsigned char diff = (a.size() == b.size()) ? 0 : 1;
++    const size_t n = std::max(a.size(), b.size());
++    for (size_t i = 0; i < n; ++i) {
++        const unsigned char x = (i < a.size()) ? (unsigned char)a[i] : 0;
++        const unsigned char y = (i < b.size()) ? (unsigned char)b[i] : 0;
++        diff |= (unsigned char)(x ^ y);
++    }
++    return diff == 0;
++}
++
+ static bool send_sse_headers(int fd) {
+     const std::string hdr =
+         "HTTP/1.1 200 OK\r\n"
+@@ -1367,6 +1379,9 @@ struct GenResult {
+     double mtp_avg_accepted = 0.0;
+     double mtp_draft_ms = 0.0;
+     double mtp_verify_ms = 0.0;
++    int ngram_rounds = 0;
++    int ngram_drafted = 0;
++    int ngram_accepted = 0;
+ };
+ 
+ // One segment of a slot's cached multimodal prologue (see slot_mm_prologue_).
+@@ -1398,6 +1413,9 @@ struct ActivityRecord {
+     double mtp_tok_per_round = 0.0;
+     double mtp_draft_ms = 0.0;
+     double mtp_verify_ms = 0.0;
++    int ngram_rounds = 0;
++    int ngram_drafted = 0;
++    int ngram_accepted = 0;
+ };
+ 
+ struct LogEntry {
+@@ -1413,6 +1431,63 @@ enum JobState {
+     JOB_DONE       = 3,
+ };
+ 
++struct NgramIndex {
++    int min_len = 3;
++    std::vector<int32_t> hist;
++    std::unordered_map<uint64_t, int32_t> last_end;
++    int32_t prev_end = -1;
++
++    void reset(int n) {
++        min_len = n;
++        hist.clear();
++        last_end.clear();
++        prev_end = -1;
++    }
++
++    uint64_t key_at(size_t end) const {
++        uint64_t h = 1469598103934665603ull;
++        for (size_t k = end + 1 - (size_t)min_len; k <= end; ++k) {
++            h = (h ^ (uint64_t)(uint32_t)hist[k]) * 1099511628211ull;
++        }
++        return h;
++    }
++
++    void push(int32_t tok) {
++        hist.push_back(tok);
++        const size_t end = hist.size() - 1;
++        if ((int)hist.size() < min_len) {
++            prev_end = -1;
++            return;
++        }
++        const uint64_t h = key_at(end);
++        const auto it = last_end.find(h);
++        prev_end = (it == last_end.end()) ? -1 : it->second;
++        last_end[h] = (int32_t)end;
++    }
++
++    int candidate(int32_t * out, int max_len, int & match) const {
++        match = 0;
++        if (prev_end < 0) return 0;
++        const int32_t end = (int32_t)hist.size() - 1;
++        int k = 0;
++        while (k < 32 && prev_end - k >= 0 && hist[prev_end - k] == hist[end - k]) ++k;
++        match = k;
++        if (k < min_len) return 0;
++        const int len = std::min(max_len, (int)(end - prev_end));
++        for (int i = 0; i < len; ++i) out[i] = hist[prev_end + 1 + i];
++        return len;
++    }
++};
++
++struct NgramState {
++    NgramIndex index;
++    int long_streak = 0;
++    int long_off = 0;
++    int rounds = 0;
++    int drafted = 0;
++    int accepted = 0;
++};
++
+ struct StreamJob {
+     // Immutable request inputs (populated by HTTP thread before enqueue)
+     std::string req_id;
+@@ -1450,6 +1525,7 @@ struct StreamJob {
+     bool waiting_expand = false;
+     int32_t expand_needed_pos = 0;
+     int prefill_offset = 0;
++    std::vector<float> prefill_logits;
+     size_t seg_idx = 0;
+     int seg_offset = 0;
+     std::vector<int32_t> cur_seg_toks;
+@@ -1468,6 +1544,7 @@ struct StreamJob {
+     long mtp_accepted = 0;
+     double mtp_sum_draft = 0.0;
+     double mtp_sum_verify = 0.0;
++    NgramState ng;
+ 
+     // Producer-consumer handoff (GPU scheduler -> HTTP thread)
+     std::mutex q_mu;
+@@ -1491,6 +1568,9 @@ struct StreamJob {
+     double final_mtp_avg_accepted = 0.0;
+     double final_mtp_draft_ms = 0.0;
+     double final_mtp_verify_ms = 0.0;
++    int final_ng_rounds = 0;
++    int final_ng_drafted = 0;
++    int final_ng_accepted = 0;
+ };
+ 
+ class InklingServer {
+@@ -1515,6 +1595,13 @@ public:
+         id_eot_              = bpe_.token_id("<|endoftext|>");
+         id_invoke_tool_json_ = bpe_.token_id("<|content_invoke_tool_json|>");
+         id_invoke_tool_text_ = bpe_.token_id("<|content_invoke_tool_text|>");
++        if (const char * ev = std::getenv("NIB_NGRAM"); ev != nullptr && ev[0] != '\0') ngram_on_ = std::atoi(ev) != 0;
++        if (const char * ev = std::getenv("NIB_NGRAM_MIN"); ev != nullptr && ev[0] != '\0') ngram_min_ = std::clamp(std::atoi(ev), 1, 8);
++        if (const char * ev = std::getenv("NIB_NGRAM_MAX"); ev != nullptr && ev[0] != '\0') ngram_max_ = std::clamp(std::atoi(ev), 1, MAX_VERIFY_TOKENS - 1);
++        if (const char * ev = std::getenv("NIB_NGRAM_LONG"); ev != nullptr && ev[0] != '\0') ngram_long_ = std::clamp(std::atoi(ev), 1, 32);
++        std::printf("[ngram] %s min=%d max=%d long=%d (prompt-lookup drafts for solo MTP rounds)\n",
++                    ngram_on_ ? "ON" : "OFF", ngram_min_, ngram_max_, ngram_long_);
++        std::fflush(stdout);
+         char buf[384];
+         std::snprintf(buf, sizeof(buf),
+                       "Server initialized: model=%s ctx=%d req_max_ctx=%d slots=%d(%d/slot%s) kv=%s sparse_pages=%d mtp=%s(ctx=%d) vision=%s vram=%.2f GiB",
+@@ -1593,6 +1680,21 @@ public:
+             ::close(fd);
+             return;
+         }
++        if (!cfg_.api_key.empty() && !(req.method == "GET" && req.path == "/health")) {
++            const std::string bearer = "Bearer ";
++            auto it_auth = req.headers.find("authorization");
++            auto it_key = req.headers.find("x-api-key");
++            const bool authorized =
++                (it_auth != req.headers.end() && it_auth->second.rfind(bearer, 0) == 0 &&
++                 constant_time_equal(it_auth->second.substr(bearer.size()), cfg_.api_key)) ||
++                (it_key != req.headers.end() && constant_time_equal(it_key->second, cfg_.api_key));
++            if (!authorized) {
++                send_http_response(fd, 401, "Unauthorized", "application/json",
++                    "{\"error\":{\"message\":\"Incorrect API key provided.\",\"type\":\"invalid_request_error\",\"param\":null,\"code\":\"invalid_api_key\"}}");
++                ::close(fd);
++                return;
++            }
++        }
+         if (req.method == "GET" &&
+             (req.path == "/" || req.path == "/index.html" ||
+              req.path == "/ui" || req.path.rfind("/ui/", 0) == 0)) {
+@@ -1735,6 +1837,24 @@ public:
+             ::close(fd);
+             return;
+         }
++        if (req.method == "GET" && req.path == "/slots") {
++            std::ostringstream oss;
++            oss << "[";
++            {
++                std::lock_guard<std::mutex> slk(sched_mu_);
++                for (int c = 0; c < eng_.num_slots(); ++c) {
++                    if (c > 0) oss << ",";
++                    oss << "{\"id\":" << c
++                        << ",\"is_processing\":" << (active_slots_pub_[c] != nullptr ? "true" : "false")
++                        << ",\"slot_span\":" << slot_span_pub_[c]
++                        << ",\"n_ctx\":" << eng_.slot_ctx() << "}";
++                }
++            }
++            oss << "]";
++            send_http_response(fd, 200, "OK", "application/json", oss.str());
++            ::close(fd);
++            return;
++        }
+         if (req.method == "GET" && req.path == "/v1/models") {
+             const NibDeviceInfo & dev_info = nib_device_info(0);
+             const int32_t req_ctx = request_max_ctx();
+@@ -1802,6 +1922,9 @@ public:
+                     << ",\"mtp_tok_per_round\":" << a.mtp_tok_per_round
+                     << ",\"mtp_draft_ms\":" << a.mtp_draft_ms
+                     << ",\"mtp_verify_ms\":" << a.mtp_verify_ms
++                    << ",\"ngram_rounds\":" << a.ngram_rounds
++                    << ",\"ngram_drafted\":" << a.ngram_drafted
++                    << ",\"ngram_accepted\":" << a.ngram_accepted
+                     << ",\"finish_reason\":" << json_str(a.finish_reason) << "}";
+             }
+             oss << "]}";
+@@ -2083,6 +2206,9 @@ private:
+         rec.mtp_tok_per_round = gr.mtp_tok_per_round;
+         rec.mtp_draft_ms = gr.mtp_draft_ms;
+         rec.mtp_verify_ms = gr.mtp_verify_ms;
++        rec.ngram_rounds = gr.ngram_rounds;
++        rec.ngram_drafted = gr.ngram_drafted;
++        rec.ngram_accepted = gr.ngram_accepted;
+         std::lock_guard<std::mutex> tlk(telemetry_mu_);
+         rec.id = ++total_requests_;
+         total_prompt_tokens_ += (uint64_t)std::max(0, gr.prompt_tokens);
+@@ -2157,15 +2283,15 @@ private:
+         const double pps = (gr.prompt_ms > 0.0 && prefilled_tokens > 0)
+             ? ((double)prefilled_tokens / (gr.prompt_ms / 1000.0)) : 0.0;
+         const double tps = (gr.predicted_ms > 0.0) ? ((double)gr.completion_tokens / (gr.predicted_ms / 1000.0)) : 0.0;
+-        char buf[544];
++        char buf[640];
+         std::snprintf(buf, sizeof(buf),
+             "{\"prompt_ms\":%.2f,\"prompt_per_second\":%.2f,\"predicted_ms\":%.2f,"
+             "\"predicted_per_second\":%.2f,\"cache_hit_tokens\":%d,\"slot\":%d,\"slot_span\":%d,"
+             "\"mtp_used\":%s,\"mtp_tok_per_round\":%.3f,\"mtp_avg_accepted\":%.3f,"
+-            "\"mtp_draft_ms\":%.3f,\"mtp_verify_ms\":%.3f}",
++            "\"mtp_draft_ms\":%.3f,\"mtp_verify_ms\":%.3f,\"ngram_rounds\":%d,\"ngram_drafted\":%d,\"ngram_accepted\":%d}",
+             gr.prompt_ms, pps, gr.predicted_ms, tps, gr.cache_hit_tokens, gr.slot, gr.slot_span,
+             gr.mtp_used ? "true" : "false", gr.mtp_tok_per_round, gr.mtp_avg_accepted,
+-            gr.mtp_draft_ms, gr.mtp_verify_ms);
++            gr.mtp_draft_ms, gr.mtp_verify_ms, gr.ngram_rounds, gr.ngram_drafted, gr.ngram_accepted);
+         return buf;
+     }
+ 
+@@ -2223,9 +2349,10 @@ private:
+         slot0_ckpt_span_ = 0;
+         slot0_ckpt_mm_prologue_.clear();
+         slot0_ckpt_toks_.clear();
++        slot0_ckpt_logits_.clear();
+     }
+ 
+-    void save_slot0_checkpoint() {
++    void save_slot0_checkpoint(const std::vector<float> & logits) {
+         if (!slot_cache_valid_[0]) return;
+         const int64_t n = slot_cached_total(0);
+         if (n < SLOT0_CKPT_MIN_TOKENS || (int64_t)eng_.slot_pos(0) != n) return;
+@@ -2233,6 +2360,7 @@ private:
+         slot0_ckpt_mm_prologue_ = slot_mm_prologue_[0];
+         slot0_ckpt_toks_ = slot_cached_toks_[0];
+         slot0_ckpt_span_ = std::max(1, slot_cache_span_[0]);
++        slot0_ckpt_logits_ = logits;
+         slot0_ckpt_drafter_valid_ = false;
+         if (drafter_ != nullptr && drafter_in_sync_ && drafter_->length() == (int)n) {
+             slot0_ckpt_drafter_valid_ = drafter_->save_checkpoint(slot0_ckpt_drafter_);
+@@ -2245,7 +2373,8 @@ private:
+                                     int64_t total,
+                                     const StreamJob & cand,
+                                     int * resume_seg,
+-                                    int * resume_off) {
++                                    int * resume_off,
++                                    bool exact_ok) {
+         *resume_seg = 0;
+         *resume_off = 0;
+         if (total <= 0) return 0;
+@@ -2253,7 +2382,7 @@ private:
+         if (!cand.has_images) {
+             if (!pro.empty()) return 0;
+             const int n = (int)tail.size();
+-            if ((int)cand.prompt_toks.size() <= n) return 0;
++            if ((int)cand.prompt_toks.size() < n + (exact_ok ? 0 : 1)) return 0;
+             if (!std::equal(tail.begin(), tail.end(), cand.prompt_toks.begin())) return 0;
+             return n;
+         }
+@@ -2305,7 +2434,8 @@ private:
+         const int64_t total = prefix_total_tokens(slot0_ckpt_mm_prologue_, slot0_ckpt_toks_);
+         if (total <= 0 || (int64_t)eng_.slot_pos(0) < total) return 0;
+         return match_prefix_against(slot0_ckpt_mm_prologue_, slot0_ckpt_toks_, total,
+-                                    cand, resume_seg, resume_off);
++                                    cand, resume_seg, resume_off,
++                                    !cand.has_images && !slot0_ckpt_logits_.empty());
+     }
+ 
+     void update_cache_span(int c) {
+@@ -2339,7 +2469,7 @@ private:
+         const int64_t total = slot_cached_total(c);
+         if (total <= 0 || (int64_t)eng_.slot_pos(c) != total) return 0;
+         return match_prefix_against(slot_mm_prologue_[c], slot_cached_toks_[c], total,
+-                                    cand, resume_seg, resume_off);
++                                    cand, resume_seg, resume_off, false);
+     }
+ 
+     // Populate matched image token counts from slot c's cached prologue once a hit is chosen.
+@@ -2492,6 +2622,9 @@ private:
+             job->final_prompt_ms = job->sched_prompt_ms;
+             job->final_predicted_ms = pred_ms;
+             job->final_mtp_used = job->sched_mtp_used;
++            job->final_ng_rounds = job->ng.rounds;
++            job->final_ng_drafted = job->ng.drafted;
++            job->final_ng_accepted = job->ng.accepted;
+             if (job->mtp_rounds > 0) {
+                 job->final_mtp_avg_accepted  = (double)job->mtp_accepted / (double)job->mtp_rounds;
+                 job->final_mtp_tok_per_round = 1.0 + job->final_mtp_avg_accepted;
+@@ -2534,6 +2667,7 @@ private:
+             finish_job(job, "length");
+             return false;
+         }
++        if (ngram_on_) job->ng.index.push(tok);
+         job->cur_tok = tok;
+         return true;
+     }
+@@ -2900,6 +3034,9 @@ private:
+                     if (hit_ok) {
+                         next_job->sched_cache_hit_tokens = chosen_prefix_len;
+                         next_job->prefill_offset = chosen_prefix_len;
++                        if (chosen_ckpt_rollback && chosen_prefix_len == (int)next_job->prompt_toks.size()) {
++                            next_job->prefill_logits = slot0_ckpt_logits_;
++                        }
+                     } else {
+                         chosen_prefix_hit = false;
+                     }
+@@ -3010,6 +3147,10 @@ private:
+ 
+         if (!job->has_images) {
+             const int total = (int)job->prompt_toks.size();
++            if (job->prefill_offset == total && !job->prefill_logits.empty()) {
++                begin_decoding(job, job->prefill_logits);
++                return;
++            }
+             const int rem = total - job->prefill_offset;
+             const int chunk = std::min(eng_.prefill_ubatch(), rem);
+             const bool is_last = (job->prefill_offset + chunk == total);
+@@ -3044,15 +3185,9 @@ private:
+                 slot_cache_valid_[c] = true;
+                 update_cache_span(c);
+                 if (c == 0 && total >= SLOT0_CKPT_MIN_TOKENS) {
+-                    save_slot0_checkpoint();
++                    save_slot0_checkpoint(logits);
+                 }
+-                job->sched_prompt_ms = std::chrono::duration<double, std::milli>(
+-                    std::chrono::steady_clock::now() - job->t_prefill_start).count();
+-                job->t_decode_start = std::chrono::steady_clock::now();
+-                job->state = JOB_DECODING;
+-                job->live_state.store(JOB_DECODING, std::memory_order_relaxed);
+-                int32_t first_tok = sample_logits(logits, job->sp, job->rng);
+-                (void)emit_token(job, first_tok, /*mark_prefill_ready=*/true);
++                begin_decoding(job, logits);
+             }
+             return;
+         }
+@@ -3203,7 +3338,7 @@ private:
+     //   prologue = segments up to and including the last image, tail = text after it.
+     // Image segments are identified by content hash (+ their ViT token count), so a later
+     // request carrying byte-identical images and identical text replays this KV.
+-    void commit_multimodal_prefix(const std::shared_ptr<StreamJob> & job) {
++    void commit_multimodal_prefix(const std::shared_ptr<StreamJob> & job, const std::vector<float> & logits) {
+         const int c = job->slot;
+         clear_slot_cache(c);
+         size_t last_img = SIZE_MAX;
+@@ -3243,25 +3378,41 @@ private:
+         slot_cache_valid_[c] = true;
+         update_cache_span(c);
+         if (c == 0 && slot_cached_total(0) >= SLOT0_CKPT_MIN_TOKENS) {
+-            save_slot0_checkpoint();
++            save_slot0_checkpoint(logits);
+         }
+     }
+ 
+     void finish_multimodal_prefill(const std::shared_ptr<StreamJob> & job, const std::vector<float> & logits) {
+         const int c = job->slot;
+-        commit_multimodal_prefix(job);
++        commit_multimodal_prefix(job, logits);
+         const int32_t max_reachable = span_ctx_limit(c, eng_.num_slots() - c);
+         const int max_avail = std::max(1, max_reachable - eng_.slot_pos(c) - 8);
+         if (job->max_tokens > max_avail) job->max_tokens = max_avail;
++        begin_decoding(job, logits);
++    }
++
++    void begin_decoding(const std::shared_ptr<StreamJob> & job, const std::vector<float> & logits) {
+         job->sched_prompt_ms = std::chrono::duration<double, std::milli>(
+             std::chrono::steady_clock::now() - job->t_prefill_start).count();
+         job->t_decode_start = std::chrono::steady_clock::now();
+         job->state = JOB_DECODING;
+         job->live_state.store(JOB_DECODING, std::memory_order_relaxed);
++        if (ngram_on_) {
++            job->ng.index.reset(ngram_min_);
++            for (const int32_t t : job->prompt_toks) job->ng.index.push(t);
++        }
+         int32_t first_tok = sample_logits(logits, job->sp, job->rng);
+         (void)emit_token(job, first_tok, /*mark_prefill_ready=*/true);
+     }
+ 
++    int ngram_candidate(const std::shared_ptr<StreamJob> & job, int32_t * out, int & match) {
++        if (!ngram_on_ || drafter_->kind() != SpecDrafter::DFLASH2) {
++            match = 0;
++            return 0;
++        }
++        return job->ng.index.candidate(out, ngram_max_, match);
++    }
++
+     // Exact lossless DSpark MTP speculative round (solo slot 0 fast path — 0% regression).
+     void run_solo_mtp_round(const std::shared_ptr<StreamJob> & job) {
+         job->sched_mtp_used = true;
+@@ -3278,22 +3429,41 @@ private:
+         drafter_->note_tokens(&anchor, 1);
+ 
+         const int P = eng_.current_pos();
+-        (void)hipEventRecord(ev0_, eng_.stream());
+-        DSparkDraft d = drafter_->draft(anchor, P);
+-        (void)hipEventRecord(ev1_, eng_.stream());
+-        (void)hipStreamSynchronize(eng_.stream());
+-        float d_ms = 0.0f;
+-        (void)hipEventElapsedTime(&d_ms, ev0_, ev1_);
+-        job->mtp_sum_draft += d_ms;
+-
+         int32_t drafts[7] = {0};
+-        float conf_f[7] = {0.0f};
+-        (void)hipMemcpy(conf_f, d.conf, sizeof(float) * 7, hipMemcpyDeviceToHost);
+-        (void)hipMemcpy(drafts, d.tokens, sizeof(int32_t) * 7, hipMemcpyDeviceToHost);
+-
+-        int lead = 0;
+-        while (lead < 7 && conf_f[lead] > cfg_.spec_threshold) ++lead;
+-        const int m = std::max(2, std::min(8, lead + 1));
++        int32_t ng_toks[7] = {0};
++        int ng_match = 0;
++        const int ng_len = ngram_candidate(job, ng_toks, ng_match);
++        NgramState & ng = job->ng;
++        const bool ng_long_ok = ng.long_off == 0;
++        if (ng.long_off > 0) --ng.long_off;
++        const bool ng_long = ng_len >= 2 && ng_match >= ngram_long_ && ng_long_ok;
++        bool ng_used = ng_long;
++        int m = 0;
++        if (ng_long) {
++            m = ng_len + 1;
++            std::copy_n(ng_toks, ng_len, drafts);
++        } else {
++            (void)hipEventRecord(ev0_, eng_.stream());
++            DSparkDraft d = drafter_->draft(anchor, P);
++            (void)hipEventRecord(ev1_, eng_.stream());
++            (void)hipStreamSynchronize(eng_.stream());
++            float d_ms = 0.0f;
++            (void)hipEventElapsedTime(&d_ms, ev0_, ev1_);
++            job->mtp_sum_draft += d_ms;
++
++            float conf_f[7] = {0.0f};
++            (void)hipMemcpy(conf_f, d.conf, sizeof(float) * 7, hipMemcpyDeviceToHost);
++            (void)hipMemcpy(drafts, d.tokens, sizeof(int32_t) * 7, hipMemcpyDeviceToHost);
++
++            int lead = 0;
++            while (lead < 7 && conf_f[lead] > cfg_.spec_threshold) ++lead;
++            m = std::max(2, std::min(8, lead + 1));
++            if (ng_len > lead && drafts[0] == ng_toks[0]) {
++                ng_used = true;
++                m = ng_len + 1;
++                std::copy_n(ng_toks, ng_len, drafts);
++            }
++        }
+         int32_t round_tokens[8] = {0};
+         round_tokens[0] = anchor;
+         for (int r = 1; r < m; ++r) round_tokens[r] = drafts[r - 1];
+@@ -3417,6 +3587,12 @@ private:
+                 }
+             }
+         }
++        if (!ng_long || 2 * acc >= ng_len) {
++            ng.long_streak = 0;
++        } else if (++ng.long_streak >= 4) {
++            ng.long_streak = 0;
++            ng.long_off = 32;
++        }
+         job->mtp_sum_verify += v_ms;
+ 
+         int emit_acc = acc;
+@@ -3446,6 +3622,11 @@ private:
+ 
+         ++job->mtp_rounds;
+         job->mtp_accepted += emit_acc;
++        if (ng_used) {
++            ++job->ng.rounds;
++            job->ng.drafted += m - 1;
++            job->ng.accepted += emit_acc;
++        }
+ 
+         for (int r = 0; r < emit_acc; ++r) {
+             drafter_->note_tokens(&drafts[r], 1);
+@@ -4248,6 +4429,9 @@ private:
+             gr.mtp_avg_accepted  = job->final_mtp_avg_accepted;
+             gr.mtp_draft_ms      = job->final_mtp_draft_ms;
+             gr.mtp_verify_ms     = job->final_mtp_verify_ms;
++            gr.ngram_rounds      = job->final_ng_rounds;
++            gr.ngram_drafted     = job->final_ng_drafted;
++            gr.ngram_accepted    = job->final_ng_accepted;
+             if (!stopped_by_http) {
+                 gr.finish_reason = job->finish_reason;
+             }
+@@ -4263,13 +4447,18 @@ private:
+         } else {
+             std::snprintf(slot_tag, sizeof(slot_tag), "s%d", gr.slot);
+         }
++        char ng_tag[48] = "";
++        if (gr.ngram_rounds > 0) {
++            std::snprintf(ng_tag, sizeof(ng_tag), ", ngram %d/%d", gr.ngram_accepted, gr.ngram_drafted);
++        }
+         char log_buf[384];
+         std::snprintf(log_buf, sizeof(log_buf),
+-                      "%s %s [%s] | prompt=%d (cached=%d, %.0f ms) | gen=%d in %.0f ms (%.1f tok/s%s%s)",
++                      "%s %s [%s] | prompt=%d (cached=%d, %.0f ms) | gen=%d in %.0f ms (%.1f tok/s%s%s%s)",
+                       is_chat ? "chat" : "cmpl", stream ? "stream" : "sync", slot_tag,
+                       gr.prompt_tokens, gr.cache_hit_tokens, gr.prompt_ms,
+                       gr.completion_tokens, gr.predicted_ms, tps,
+                       gr.mtp_used ? ", MTP" : "",
++                      ng_tag,
+                       gr.tool_calls.empty() ? "" : ", tools");
+         std::printf("[serve] %s\n", log_buf);
+         std::fflush(stdout);
+@@ -4382,6 +4571,7 @@ private:
+     static constexpr int SLOT0_CKPT_MIN_TOKENS = 512;
+     std::vector<SlotCacheSeg> slot0_ckpt_mm_prologue_;
+     std::vector<int32_t> slot0_ckpt_toks_;
++    std::vector<float> slot0_ckpt_logits_;
+     InklingEngine::Slot0Checkpoint slot0_ckpt_eng_;
+     SpecDrafter::Checkpoint slot0_ckpt_drafter_;
+     bool slot0_ckpt_valid_ = false;
+@@ -4409,6 +4599,10 @@ private:
+     std::deque<LogEntry> logs_;
+     uint64_t total_requests_ = 0;
+     uint64_t total_prompt_tokens_ = 0;
++    bool ngram_on_ = true;
++    int ngram_min_ = 3;
++    int ngram_max_ = 7;
++    int ngram_long_ = 8;
+     uint64_t total_completion_tokens_ = 0;
+ };
+ 
+diff --git a/src/server.hpp b/src/server.hpp
+index 8c6b66f..803b579 100644
+--- a/src/server.hpp
++++ b/src/server.hpp
+@@ -26,6 +26,7 @@ struct ServerConfig {
+     float       default_min_p = 0.0f;
+     int         default_top_k = 0;
+     std::string output_dir = "outputs";
++    std::string api_key;
+ };
+ 
+ // Runs a blocking, multi-threaded OpenAI-compatible HTTP/1.1 + SSE server
+diff --git a/tests/cache_test.py b/tests/cache_test.py
+new file mode 100644
+index 0000000..703127b
+--- /dev/null
++++ b/tests/cache_test.py
+@@ -0,0 +1,131 @@
++#!/usr/bin/env python3
++import json
++import os
++import random
++import sys
++import time
++import urllib.error
++import urllib.request
++
++BASE = sys.argv[1].rstrip("/")
++MODEL = sys.argv[2]
++KEY = os.environ.get("NIB_API_KEY", "")
++FAST_TTFT = 2.0
++SPARSE_SWITCH_TOKENS = 65536
++CACHE_SLACK = 64
++WORDS = 35000
++SYLLABLES = ["ka", "lo", "mi", "ren", "tu", "sa", "vel", "dor", "qui", "nas", "bel", "or", "zen", "fa", "gim", "ter"]
++failures = 0
++
++
++def check(name, ok, detail=""):
++    global failures
++    if not ok:
++        failures += 1
++    print(f"{'PASS' if ok else 'FAIL'}: {name}" + (f" - {detail}" if detail else ""), flush=True)
++
++
++def synthetic_text():
++    rng = random.Random(20261130)
++    words = []
++    for i in range(WORDS):
++        word = "".join(rng.choice(SYLLABLES) for _ in range(rng.randint(2, 4)))
++        words.append(word + ("\n" if i % 12 == 11 else " "))
++    return "".join(words)
++
++
++def chat(messages):
++    body = {
++        "model": MODEL,
++        "messages": messages,
++        "max_tokens": 48,
++        "temperature": 0,
++        "seed": 1234,
++        "stream": True,
++    }
++    req = urllib.request.Request(
++        BASE + "/v1/chat/completions",
++        data=json.dumps(body).encode("utf-8"),
++        method="POST",
++        headers={"Content-Type": "application/json", "Authorization": "Bearer " + KEY},
++    )
++    started = time.time()
++    ttft = None
++    content = ""
++    reasoning = ""
++    usage = {}
++    with urllib.request.urlopen(req, timeout=900) as resp:
++        for raw in resp:
++            line = raw.decode("utf-8", "replace").strip()
++            if not line.startswith("data:"):
++                continue
++            payload = line[len("data:"):].strip()
++            if payload == "[DONE]":
++                break
++            event = json.loads(payload)
++            if event.get("usage"):
++                usage = event["usage"]
++            for choice in event.get("choices", []):
++                delta = choice.get("delta", {})
++                piece_c = delta.get("content") or ""
++                piece_r = delta.get("reasoning_content") or ""
++                if (piece_c or piece_r) and ttft is None:
++                    ttft = time.time() - started
++                content += piece_c
++                reasoning += piece_r
++    return {
++        "ttft": ttft if ttft is not None else time.time() - started,
++        "prompt": int(usage.get("prompt_tokens", 0)),
++        "cached": int(usage.get("prompt_tokens_details", {}).get("cached_tokens", 0)),
++        "content": content,
++        "reasoning": reasoning,
++    }
++
++
++def fmt(r):
++    return f"ttft={r['ttft']:.2f}s cached={r['cached']} prompt={r['prompt']}"
++
++
++def run():
++    if not KEY:
++        check("NIB_API_KEY set", False, "export NIB_API_KEY before running")
++        return
++
++    question = "In one sentence, what is the reference text about?"
++    user = {"role": "user", "content": synthetic_text() + "\n\n" + question}
++
++    cold = chat([user])
++    check("cold read is above the sparse-attention switch and returns text",
++          cold["prompt"] >= SPARSE_SWITCH_TOKENS and cold["content"].strip() != "", fmt(cold))
++    base_tokens = cold["prompt"]
++
++    retry = chat([user])
++    check("identical retry is fast, cached, and token-identical",
++          retry["ttft"] < FAST_TTFT and retry["cached"] >= base_tokens - CACHE_SLACK
++          and retry["content"] == cold["content"] and retry["reasoning"] == cold["reasoning"],
++          fmt(retry))
++
++    follow_q = {"role": "user", "content": "Name one word that appears in the text."}
++    whole = {"role": "assistant", "content": cold["content"], "reasoning_content": cold["reasoning"]}
++    reply_whole = chat([user, whole, follow_q])
++    check("follow-up with reply sent back is fast and cached",
++          reply_whole["ttft"] < FAST_TTFT and reply_whole["cached"] >= base_tokens - CACHE_SLACK,
++          fmt(reply_whole))
++
++    reset = chat([user])
++    print(f"INFO: second cold read before reasoning-dropped follow-up: {fmt(reset)}", flush=True)
++
++    dropped = {"role": "assistant", "content": cold["content"]}
++    reasoning_dropped = chat([user, dropped, follow_q])
++    check("follow-up with reasoning_content dropped is fast and cached",
++          reasoning_dropped["ttft"] < FAST_TTFT and reasoning_dropped["cached"] >= base_tokens - CACHE_SLACK,
++          fmt(reasoning_dropped))
++
++
++try:
++    run()
++except Exception as exc:
++    check("test harness completed", False, f"{type(exc).__name__}: {exc}")
++
++print(f"RESULT: {'FAIL' if failures else 'PASS'} ({failures} failed)", flush=True)
++sys.exit(1 if failures else 0)
+diff --git a/tests/ngram_test.py b/tests/ngram_test.py
+new file mode 100644
+index 0000000..94dc5fc
+--- /dev/null
++++ b/tests/ngram_test.py
+@@ -0,0 +1,111 @@
++#!/usr/bin/env python3
++import json
++import os
++import random
++import sys
++import time
++import urllib.error
++import urllib.request
++
++BASE = sys.argv[1].rstrip("/")
++MODEL = sys.argv[2]
++KEY = os.environ.get("NIB_API_KEY", "")
++failures = 0
++
++
++def check(name, ok, detail=""):
++    global failures
++    if not ok:
++        failures += 1
++    suffix = f" - {detail}" if detail else ""
++    print(f"{'PASS' if ok else 'FAIL'}: {name}{suffix}", flush=True)
++
++
++def post_chat(body, timeout=900):
++    data = json.dumps(body).encode()
++    req = urllib.request.Request(BASE + "/v1/chat/completions", data=data, method="POST")
++    req.add_header("Content-Type", "application/json")
++    req.add_header("Authorization", "Bearer " + KEY)
++    with urllib.request.urlopen(req, timeout=timeout) as r:
++        return json.loads(r.read().decode("utf-8", "replace"))
++
++
++def chat_body(prompt, max_tokens, temperature):
++    return {
++        "model": MODEL,
++        "messages": [{"role": "user", "content": prompt}],
++        "max_tokens": max_tokens,
++        "temperature": temperature,
++        "stream": False,
++    }
++
++
++def synthetic_code_file(target_chars):
++    rng = random.Random(20261201)
++    parts = ["import math\n\n"]
++    i = 0
++    while sum(len(p) for p in parts) < target_chars:
++        i += 1
++        name = f"compute_{rng.choice(['delta', 'gamma', 'sigma', 'omega'])}_{i:03d}"
++        a, b, c = rng.randint(2, 97), rng.randint(2, 97), rng.randint(2, 97)
++        parts.append(
++            f"def {name}(values, scale={a / 10:.1f}):\n"
++            f"    total = 0.0\n"
++            f"    for idx, v in enumerate(values):\n"
++            f"        if idx % {b} == 0:\n"
++            f"            total += math.sqrt(abs(v) + {c}) * scale\n"
++            f"        else:\n"
++            f"            total -= v / ({a} + idx)\n"
++            f"    return round(total, {i % 6})\n\n"
++        )
++    return "".join(parts)
++
++
++def run_copy_task():
++    code = synthetic_code_file(10000)
++    prompt = (
++        "Here is a Python file:\n\n```python\n" + code + "```\n\n"
++        "Reproduce this file exactly, character for character, inside one code block. "
++        "Output nothing else."
++    )
++    t0 = time.time()
++    resp = post_chat(chat_body(prompt, 6000, 0))
++    elapsed = time.time() - t0
++    text = resp["choices"][0]["message"].get("content") or ""
++    tokens = resp.get("usage", {}).get("completion_tokens", 0)
++    tps = tokens / elapsed if elapsed > 0 else 0.0
++    reproduced = code.strip() in text
++    check("copy task reproduces the file", reproduced,
++          f"completion_tokens={tokens} tok/s={tps:.1f} wall={elapsed:.1f}s")
++    return reproduced
++
++
++def run_determinism():
++    prompt = "Write a short poem about rivers in exactly four lines."
++    a = post_chat(chat_body(prompt, 200, 0))["choices"][0]["message"].get("content")
++    b = post_chat(chat_body(prompt, 200, 0))["choices"][0]["message"].get("content")
++    check("greedy determinism: identical text on repeat", a == b and bool(a),
++          f"len={len(a or '')}")
++
++
++def run_sampled():
++    resp = post_chat(chat_body("Name three colours.", 120, 1.0))
++    choice = resp["choices"][0]
++    content = choice["message"].get("content") or ""
++    tokens = resp.get("usage", {}).get("completion_tokens", 0)
++    check("sampled temperature=1 request completes",
++          choice.get("finish_reason") in ("stop", "length") and tokens > 0 and bool(content.strip()),
++          f"finish={choice.get('finish_reason')} completion_tokens={tokens}")
++
++
++def main():
++    for step in (run_copy_task, run_determinism, run_sampled):
++        try:
++            step()
++        except (urllib.error.URLError, OSError, KeyError, IndexError, ValueError) as e:
++            check(step.__name__, False, f"error: {e}")
++    return 1 if failures else 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/tests/server_test.py b/tests/server_test.py
+new file mode 100755
+index 0000000..a591c2c
+--- /dev/null
++++ b/tests/server_test.py
+@@ -0,0 +1,151 @@
++#!/usr/bin/env python3
++import json
++import os
++import sys
++import time
++import urllib.error
++import urllib.request
++
++BASE = sys.argv[1].rstrip("/")
++MODEL = sys.argv[2]
++KEY = os.environ.get("NIB_API_KEY", "")
++failures = 0
++
++
++def check(name, ok, detail=""):
++    global failures
++    if not ok:
++        failures += 1
++    suffix = f" - {detail}" if detail else ""
++    print(f"{'PASS' if ok else 'FAIL'}: {name}{suffix}", flush=True)
++
++
++def send(method, path, body=None, headers=None, timeout=600):
++    data = json.dumps(body).encode() if body is not None else None
++    req = urllib.request.Request(BASE + path, data=data, method=method, headers=headers or {})
++    if data is not None:
++        req.add_header("Content-Type", "application/json")
++    try:
++        with urllib.request.urlopen(req, timeout=timeout) as r:
++            return r.status, r.read().decode("utf-8", "replace")
++    except urllib.error.HTTPError as e:
++        return e.code, e.read().decode("utf-8", "replace")
++
++
++def auth(key):
++    return {"Authorization": "Bearer " + key}
++
++
++def api_key_header(key):
++    return {"x-api-key": key}
++
++
++def chat_body(prompt, max_tokens, stream=False):
++    return {
++        "model": MODEL,
++        "messages": [{"role": "user", "content": prompt}],
++        "max_tokens": max_tokens,
++        "temperature": 0,
++        "stream": stream,
++    }
++
++
++def slots(headers):
++    status, text = send("GET", "/slots", headers=headers)
++    return status, json.loads(text) if status == 200 else None
++
++
++def wait_idle(timeout=30.0):
++    deadline = time.time() + timeout
++    while True:
++        status, data = slots(auth(KEY))
++        if status == 200 and data and all(not s["is_processing"] for s in data):
++            return True
++        if time.time() > deadline:
++            return False
++        time.sleep(0.5)
++
++
++def run():
++    if not KEY:
++        check("NIB_API_KEY set", False, "export NIB_API_KEY before running")
++        return
++
++    status, _ = send("GET", "/health")
++    check("GET /health without key is 200", status == 200, f"status={status}")
++
++    for path in ("/v1/models", "/slots"):
++        status, body = send("GET", path)
++        check(f"GET {path} without key is 401", status == 401, f"status={status}")
++        if status == 401:
++            err = json.loads(body).get("error", {})
++            check(f"GET {path} 401 body is OpenAI error JSON", err.get("code") == "invalid_api_key", body[:200])
++
++    status, _ = send("GET", "/v1/models", headers={"Authorization": KEY})
++    check("GET /v1/models with bare key (no Bearer) is 401", status == 401, f"status={status}")
++
++    status, _ = send("GET", "/v1/models", headers=auth("wrong-" + KEY))
++    check("GET /v1/models with wrong key is 401", status == 401, f"status={status}")
++    status, _ = send("GET", "/slots", headers=auth("wrong-" + KEY))
++    check("GET /slots with wrong key is 401", status == 401, f"status={status}")
++
++    status, _ = send("GET", "/v1/models", headers=api_key_header(KEY))
++    check("GET /v1/models with x-api-key is 200", status == 200, f"status={status}")
++    status, _ = send("GET", "/v1/models", headers=api_key_header("wrong-" + KEY))
++    check("GET /v1/models with wrong x-api-key is 401", status == 401, f"status={status}")
++
++    status, _ = send("POST", "/v1/chat/completions", chat_body("Say OK.", 8), {"Content-Type": "application/json"})
++    check("POST /v1/chat/completions without key is 401", status == 401, f"status={status}")
++    status, _ = send("POST", "/v1/chat/completions", chat_body("Say OK.", 8), auth("wrong-" + KEY))
++    check("POST /v1/chat/completions with wrong key is 401", status == 401, f"status={status}")
++
++    status, text = send("GET", "/v1/models", headers=auth(KEY))
++    check("GET /v1/models with key is 200", status == 200, f"status={status}")
++
++    status, text = send("POST", "/v1/chat/completions", chat_body("Reply with the single word OK.", 256), auth(KEY))
++    content = ""
++    if status == 200:
++        content = json.loads(text)["choices"][0]["message"].get("content") or ""
++    check("short chat completion returns text", status == 200 and content.strip() != "", f"status={status}")
++
++    idle = wait_idle()
++    check("/slots is idle (all is_processing false) before streaming", idle)
++
++    status, data = slots(auth(KEY))
++    check("GET /slots with key is 200 list", status == 200 and isinstance(data, list) and len(data) >= 1,
++          f"status={status}")
++    if data is not None:
++        check("/slots entries have integer id and boolean is_processing",
++              all(isinstance(s.get("id"), int) and isinstance(s.get("is_processing"), bool) for s in data))
++
++    body = chat_body("Count from 1 to 300, one number per line.", 400, stream=True)
++    data_bytes = json.dumps(body).encode()
++    req = urllib.request.Request(BASE + "/v1/chat/completions", data=data_bytes, method="POST",
++                                 headers={"Content-Type": "application/json", **auth(KEY)})
++    seen_busy = False
++    events = 0
++    with urllib.request.urlopen(req, timeout=600) as r:
++        while events < 5:
++            line = r.readline().decode("utf-8", "replace")
++            if not line:
++                break
++            if line.startswith("data:") and "[DONE]" not in line:
++                events += 1
++        mid_status, mid = slots(auth(KEY))
++        seen_busy = mid_status == 200 and any(s["is_processing"] for s in mid)
++        while True:
++            line = r.readline().decode("utf-8", "replace")
++            if not line or "[DONE]" in line:
++                break
++    check("/slots reports is_processing true during streamed completion", seen_busy)
++
++    check("/slots returns to is_processing false after stream ends", wait_idle())
++
++
++try:
++    run()
++except Exception as exc:
++    check("test harness completed", False, f"{type(exc).__name__}: {exc}")
++
++print(f"RESULT: {'FAIL' if failures else 'PASS'} ({failures} failed)", flush=True)
++sys.exit(1 if failures else 0)

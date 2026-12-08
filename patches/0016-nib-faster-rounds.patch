@@ -1,0 +1,2956 @@
+diff --git a/include/dflash2_mtp.h b/include/dflash2_mtp.h
+index d04eb6c..d2b0246 100644
+--- a/include/dflash2_mtp.h
++++ b/include/dflash2_mtp.h
+@@ -82,6 +82,11 @@ public:
+     bool save_checkpoint(Checkpoint & out) const;
+     bool restore_checkpoint(const Checkpoint & ckpt);
+ 
++    bool init_park(int n);
++    bool park_store(int e);
++    bool park_restore(int e);
++    bool park_swap(int e);
++
+     // Selftest / debug helpers
+     double debug_gemv_check();
+     double debug_shortlist_check() { return 0.0; }
+@@ -161,6 +166,11 @@ private:
+     const uint16_t     * d_taps_base_       = nullptr;
+     hipGraphExec_t       draft_graph_exec_  = nullptr;
+     hipGraphExec_t       commit_graph_exec_ = nullptr;
++
++    uint8_t *            park_dev_         = nullptr;
++    size_t               park_entry_bytes_ = 0;
++    uint8_t *            park_tmp_         = nullptr;
++    std::vector<int>     park_len_;
+ };
+ 
+ // Unified speculative drafter facade: auto-detects DFlash 2 vs DSpark from the
+@@ -200,6 +210,11 @@ public:
+     bool save_checkpoint(Checkpoint & out) const;
+     bool restore_checkpoint(const Checkpoint & ckpt);
+ 
++    bool park_init(int n)        { return kind_ == DFLASH2 && dflash2_->init_park(n); }
++    bool park_store(int e)       { return kind_ == DFLASH2 && dflash2_->park_store(e); }
++    bool park_restore(int e)     { return kind_ == DFLASH2 && dflash2_->park_restore(e); }
++    bool park_swap(int e)        { return kind_ == DFLASH2 && dflash2_->park_swap(e); }
++
+     double debug_gemv_check();
+     double debug_shortlist_check();
+     const int32_t * debug_cand_idx() const;
+diff --git a/include/inkling_engine.h b/include/inkling_engine.h
+index 011ee53..8e36d51 100644
+--- a/include/inkling_engine.h
++++ b/include/inkling_engine.h
+@@ -473,6 +473,21 @@ void launch_q_r_prep_and_reltable(
+     const StepMeta * d_meta,
+     hipStream_t   stream);
+ 
++void launch_verify_kv_prep_fused(
++    const float * k_raw, int k_stride, const float * k_conv_w, const float * k_dyn, int k_dyn_stride,
++    const float * v_raw, int v_stride, const float * v_conv_w, const float * v_dyn, int v_dyn_stride,
++    float       * hist_k, float * hist_v,
++    KVCacheSlot   kv_slot,
++    float       * raw_copy, int raw_copy_stride,
++    const float * q_in, int q_stride, const float * q_clip_w,
++    const float * r_in, const float * r_clip_w, const float * rel_bias_w,
++    float       * q_out,
++    float       * rel_table_out,
++    bool          apply_tau,
++    int           n_tokens,
++    const StepMeta * d_meta,
++    hipStream_t   stream);
++
+ // Super-fused decode (n_tokens == 1, d_meta != nullptr):
+ // Runs Q_prep_FWHT128 + K_sconv_KV_store + V_sconv_KV_store + R_prep_reltable in ONE multi-CTA launch!
+ void launch_qkvr_prep_fused_decode(
+diff --git a/src/dflash2_mtp.cpp b/src/dflash2_mtp.cpp
+index 80d3818..750cd34 100644
+--- a/src/dflash2_mtp.cpp
++++ b/src/dflash2_mtp.cpp
+@@ -226,6 +226,11 @@ inline float df2_h_bf2f(uint16_t h) {
+     return f;
+ }
+ 
++static bool df2_graphs_enabled() {
++    const char * sp = std::getenv("NIB_STAGE_PROF");
++    return std::getenv("INKLING_MTP_NO_GRAPH") == nullptr && (sp == nullptr || std::strcmp(sp, "1") != 0);
++}
++
+ static void * df2_alloc(std::vector<void *> & allocs, size_t bytes, size_t & total, hipStream_t stream) {
+     void * p = nullptr;
+     const size_t b = (bytes + 255) & ~size_t(255);
+@@ -540,7 +545,7 @@ bool DFlash2Drafter::init(const std::string & mtp_path, const ModelWeights & w,
+         if (hipStreamSynchronize(stream_) != hipSuccess) {
+             throw std::runtime_error("DFlash2Drafter: final init sync failed");
+         }
+-        if (std::getenv("INKLING_MTP_NO_GRAPH") == nullptr) {
++        if (df2_graphs_enabled()) {
+             capture_draft_graph();
+         }
+     } catch (const std::exception & e) {
+@@ -609,6 +614,83 @@ bool DFlash2Drafter::restore_checkpoint(const Checkpoint & ckpt) {
+     return true;
+ }
+ 
++bool DFlash2Drafter::init_park(int n) {
++    if (park_dev_ != nullptr) return true;
++    if (layers_[0].k_ctx == nullptr || n < 1) return false;
++    const size_t kv_bytes  = (size_t)(WINDOW + BLOCK) * KV_DIM_D * 2;
++    const size_t pos_bytes = (size_t)WINDOW * 4;
++    park_entry_bytes_ = (size_t)N_LAYERS * (2 * kv_bytes + pos_bytes);
++    const size_t total_bytes = park_entry_bytes_ * (size_t)n;
++    void * dev = nullptr;
++    if (hipMalloc(&dev, total_bytes) != hipSuccess) return false;
++    allocs_.push_back(dev);
++    void * tmp = nullptr;
++    if (hipMalloc(&tmp, kv_bytes) != hipSuccess) return false;
++    allocs_.push_back(tmp);
++    park_dev_ = (uint8_t *)dev;
++    park_tmp_ = (uint8_t *)tmp;
++    park_len_.assign((size_t)n, 0);
++    vram_bytes_ += total_bytes + kv_bytes;
++    return true;
++}
++
++bool DFlash2Drafter::park_store(int e) {
++    if (park_dev_ == nullptr || e < 0 || e >= (int)park_len_.size()) return false;
++    const size_t kv_bytes  = (size_t)(WINDOW + BLOCK) * KV_DIM_D * 2;
++    const size_t pos_bytes = (size_t)WINDOW * 4;
++    size_t off = park_entry_bytes_ * (size_t)e;
++    for (int l = 0; l < N_LAYERS; ++l) {
++        const Layer & L = layers_[l];
++        if (hipMemcpyAsync(park_dev_ + off, L.k_ctx, kv_bytes, hipMemcpyDeviceToDevice, stream_) != hipSuccess) return false;
++        off += kv_bytes;
++        if (hipMemcpyAsync(park_dev_ + off, L.v_ctx, kv_bytes, hipMemcpyDeviceToDevice, stream_) != hipSuccess) return false;
++        off += kv_bytes;
++        if (hipMemcpyAsync(park_dev_ + off, L.ctx_pos, pos_bytes, hipMemcpyDeviceToDevice, stream_) != hipSuccess) return false;
++        off += pos_bytes;
++    }
++    park_len_[e] = length_;
++    return true;
++}
++
++bool DFlash2Drafter::park_restore(int e) {
++    if (park_dev_ == nullptr || e < 0 || e >= (int)park_len_.size()) return false;
++    const size_t kv_bytes  = (size_t)(WINDOW + BLOCK) * KV_DIM_D * 2;
++    const size_t pos_bytes = (size_t)WINDOW * 4;
++    size_t off = park_entry_bytes_ * (size_t)e;
++    for (int l = 0; l < N_LAYERS; ++l) {
++        const Layer & L = layers_[l];
++        uint8_t * const parts[3] = { (uint8_t *)L.k_ctx, (uint8_t *)L.v_ctx, (uint8_t *)L.ctx_pos };
++        const size_t sizes[3] = { kv_bytes, kv_bytes, pos_bytes };
++        for (int k = 0; k < 3; ++k) {
++            if (hipMemcpyAsync(parts[k], park_dev_ + off, sizes[k], hipMemcpyDeviceToDevice, stream_) != hipSuccess) return false;
++            off += sizes[k];
++        }
++    }
++    length_ = park_len_[e];
++    return true;
++}
++
++bool DFlash2Drafter::park_swap(int e) {
++    if (park_dev_ == nullptr || e < 0 || e >= (int)park_len_.size()) return false;
++    const size_t kv_bytes  = (size_t)(WINDOW + BLOCK) * KV_DIM_D * 2;
++    const size_t pos_bytes = (size_t)WINDOW * 4;
++    size_t off = park_entry_bytes_ * (size_t)e;
++    for (int l = 0; l < N_LAYERS; ++l) {
++        const Layer & L = layers_[l];
++        uint8_t * const parts[3] = { (uint8_t *)L.k_ctx, (uint8_t *)L.v_ctx, (uint8_t *)L.ctx_pos };
++        const size_t sizes[3] = { kv_bytes, kv_bytes, pos_bytes };
++        for (int k = 0; k < 3; ++k) {
++            uint8_t * const slot = park_dev_ + off;
++            if (hipMemcpyAsync(park_tmp_, parts[k], sizes[k], hipMemcpyDeviceToDevice, stream_) != hipSuccess) return false;
++            if (hipMemcpyAsync(parts[k], slot, sizes[k], hipMemcpyDeviceToDevice, stream_) != hipSuccess) return false;
++            if (hipMemcpyAsync(slot, park_tmp_, sizes[k], hipMemcpyDeviceToDevice, stream_) != hipSuccess) return false;
++            off += sizes[k];
++        }
++    }
++    std::swap(length_, park_len_[e]);
++    return true;
++}
++
+ void DFlash2Drafter::run_commit_piece(const uint16_t * feats, int n, int start,
+                                       const DFlash2DraftParams * dp) {
+     const int mode_gemv = dp ? 2 : 0;
+@@ -639,7 +721,7 @@ void DFlash2Drafter::commit(const uint16_t * d_feats, int n, int start) {
+             }
+             d_taps_base_ = d_feats;
+         }
+-        if (commit_graph_exec_ == nullptr && std::getenv("INKLING_MTP_NO_GRAPH") == nullptr &&
++        if (commit_graph_exec_ == nullptr && df2_graphs_enabled() &&
+             d_dp_ != nullptr) {
+             if (hipStreamSynchronize(stream_) == hipSuccess) {
+                 hipGraph_t g = nullptr;
+diff --git a/src/engine.cpp b/src/engine.cpp
+index ae94f5e..b19360e 100644
+--- a/src/engine.cpp
++++ b/src/engine.cpp
+@@ -79,7 +79,91 @@ constexpr bool FUSE_A   = true;  // A: dual mix + ctrl QKV3 + norm
+ 
+ namespace inkling {
+ 
++StageProf::~StageProf() {
++    for (hipEvent_t e : events_) (void)hipEventDestroy(e);
++}
++
++void StageProf::init(hipStream_t stream, bool graphs_on) {
++    const char * env = std::getenv("NIB_STAGE_PROF");
++    if (env == nullptr || std::strcmp(env, "1") != 0) return;
++    if (graphs_on) {
++        std::printf("[sprof] disabled: needs --no-graph\n");
++        std::fflush(stdout);
++        return;
++    }
++    stream_ = stream;
++    on_ = true;
++}
++
++hipEvent_t StageProf::event_at(size_t i) {
++    while (events_.size() <= i) {
++        hipEvent_t e = nullptr;
++        (void)hipEventCreate(&e);
++        events_.push_back(e);
++    }
++    return events_[i];
++}
++
++void StageProf::begin(StageKind kind, int m) {
++    if (!on_) return;
++    active_ = true;
++    kind_ = kind;
++    m_ = m;
++    marks_.clear();
++}
++
++void StageProf::record(const char * name, const char * sfx) {
++    (void)hipEventRecord(event_at(marks_.size()), stream_);
++    marks_.emplace_back(name, sfx);
++}
++
++void StageProf::end() {
++    if (!active_) return;
++    active_ = false;
++    const size_t n = marks_.size();
++    if (n == 0) return;
++    (void)hipEventRecord(event_at(n), stream_);
++    (void)hipEventSynchronize(events_[n]);
++    std::map<std::string, double> per;
++    for (size_t i = 0; i < n; ++i) {
++        float ms = 0.0f;
++        (void)hipEventElapsedTime(&ms, events_[i], events_[i + 1]);
++        per[std::string(marks_[i].first) + marks_[i].second] += (double)ms;
++    }
++    std::string label;
++    if (kind_ == StageKind::Decode) label = "decode";
++    else if (kind_ == StageKind::Drafter) label = "drafter";
++    else label = "verify m" + std::to_string(m_);
++    Kind & k = kinds_[label];
++    k.calls += 1;
++    for (const auto & kv : per) {
++        k.ms += kv.second;
++        Stat & s = k.stages[kv.first];
++        s.ms += kv.second;
++        s.passes += 1;
++    }
++}
++
++void StageProf::report() const {
++    if (!on_) return;
++    if (kinds_.empty()) std::printf("[sprof] no timed passes\n");
++    for (const auto & kk : kinds_) {
++        const Kind & k = kk.second;
++        std::printf("[sprof] %s: calls=%ld mean=%.3f ms/call\n", kk.first.c_str(), k.calls,
++                    k.ms / (double)k.calls);
++        std::vector<std::pair<std::string, Stat>> rows(k.stages.begin(), k.stages.end());
++        std::sort(rows.begin(), rows.end(), [](const auto & a, const auto & b) { return a.second.ms > b.second.ms; });
++        for (const auto & r : rows) {
++            std::printf("[sprof]   %-24s mean=%9.3f ms/call  %6.2f%%\n", r.first.c_str(),
++                        r.second.ms / (double)r.second.passes,
++                        k.ms > 0.0 ? 100.0 * r.second.ms / k.ms : 0.0);
++        }
++    }
++    std::fflush(stdout);
++}
++
+ InklingEngine::~InklingEngine() {
++    sprof_.report();
+     if (decode_graph_exec_) {
+         (void)hipGraphExecDestroy(decode_graph_exec_);
+     }
+@@ -104,6 +188,11 @@ InklingEngine::~InklingEngine() {
+         }
+         sparse_global_scratch_free(sparse_scratch_);
+     }
++    if (cfg_.sparse_pages > 0 && park_cap_ > 0) {
++        for (int s = 0; s < N_LAYER_SLOTS; ++s) {
++            sparse_global_page_meta_free(park_sparse_[s]);
++        }
++    }
+     if (h_meta_pinned_)     { (void)hipHostFree(h_meta_pinned_); }
+     if (h_argmax_pinned_)   { (void)hipHostFree(h_argmax_pinned_); }
+     if (h_tok_hist_pinned_) { (void)hipHostFree(h_tok_hist_pinned_); }
+@@ -206,6 +295,7 @@ bool InklingEngine::init(const std::string & model_path, const EngineConfig & cf
+     }
+     HIP_CHECK(hipSetDevice(0));
+     HIP_CHECK(hipStreamCreate(&stream_));
++    sprof_.init(stream_, cfg_.use_hip_graph);
+ 
+     // Quest block-sparse Global attention: all pages that may ever be scored are
+     // capped at SPARSE_MAX_PAGES; the trailing SPARSE_RECENT_PAGES pages are always
+@@ -747,6 +837,310 @@ void InklingEngine::rewind_pos_for_bench(int32_t target_pos) {
+     HIP_CHECK(hipStreamSynchronize(stream_));
+ }
+ 
++namespace {
++constexpr size_t PARK_STAGE_BYTES = (size_t)16 << 20;
++
++void park_shift_region(uint8_t * base, size_t pitch, size_t heads, size_t from, size_t to, size_t bytes, uint8_t * stage, hipStream_t st) {
++    for (size_t h = 0; h < heads; ++h) {
++        uint8_t * b = base + h * pitch;
++        for (size_t off = 0; off < bytes; off += PARK_STAGE_BYTES) {
++            const size_t m = std::min(PARK_STAGE_BYTES, bytes - off);
++            HIP_CHECK(hipMemcpyAsync(stage, b + from + off, m, hipMemcpyDeviceToDevice, st));
++            HIP_CHECK(hipMemcpyAsync(b + to + off, stage, m, hipMemcpyDeviceToDevice, st));
++        }
++    }
++}
++
++void park_swap_region(uint8_t * a, uint8_t * b, size_t bytes, uint8_t * stage, hipStream_t st) {
++    for (size_t off = 0; off < bytes; off += PARK_STAGE_BYTES) {
++        const size_t m = std::min(PARK_STAGE_BYTES, bytes - off);
++        HIP_CHECK(hipMemcpyAsync(stage, a + off, m, hipMemcpyDeviceToDevice, st));
++        HIP_CHECK(hipMemcpyAsync(a + off, b + off, m, hipMemcpyDeviceToDevice, st));
++        HIP_CHECK(hipMemcpyAsync(b + off, stage, m, hipMemcpyDeviceToDevice, st));
++    }
++}
++
++void park_copy(uint8_t * dev, size_t dev_pitch, uint8_t * pool, size_t pool_pitch, size_t bytes, size_t heads, bool store, hipStream_t st) {
++    for (size_t h = 0; h < heads; ++h) {
++        uint8_t * d = dev + h * dev_pitch;
++        uint8_t * p = pool + h * pool_pitch;
++        HIP_CHECK(hipMemcpyAsync(store ? p : d, store ? d : p, bytes, hipMemcpyDeviceToDevice, st));
++    }
++}
++}
++
++int32_t InklingEngine::enable_park(size_t budget_bytes, int32_t max_entries) {
++    if (cfg_.n_slots != 1 || park_cap_ > 0 || max_entries < 1 || cfg_.max_ctx < SPARSE_PAGE_SIZE) return park_cap_;
++    const size_t qs_b = (cfg_.kv_type == KV_Q8_0) ? (size_t)HEAD_DIM : (size_t)(HEAD_DIM / 2);
++    const size_t d_halves = (cfg_.kv_type == KV_Q4_1) ? (size_t)(HEAD_DIM / 16) : (size_t)(HEAD_DIM / 32);
++    const size_t d_b = d_halves * sizeof(__half);
++    const size_t sconv_b = (size_t)N_SCONV_CHANNELS * N_CONV_HIST * sizeof(float);
++    size_t per_entry = (size_t)N_LAYER_SLOTS * sconv_b;
++    double per_tok = 0.0;
++    for (int s = 0; s < N_LAYER_SLOTS; ++s) {
++        if (is_swa_slot(s)) {
++            per_entry += (size_t)cfg_.swa_cap * N_HEAD_KV * (2 * qs_b + 2 * d_b) + (size_t)cfg_.swa_cap * sizeof(int32_t);
++        } else {
++            per_tok += (double)N_HEAD_KV * (2 * qs_b + 2 * d_b) + sizeof(int32_t);
++            if (cfg_.sparse_pages > 0) {
++                const size_t dims = (cfg_.sparse_meta == SPARSE_META_Q4) ? (size_t)HEAD_DIM : (size_t)2 * HEAD_DIM;
++                per_tok += (double)N_HEAD_KV * (double)(dims + sizeof(__half)) / SPARSE_PAGE_SIZE;
++            }
++        }
++    }
++    const size_t fixed = PARK_STAGE_BYTES + per_entry * (size_t)max_entries;
++    if (budget_bytes <= fixed || per_tok <= 0.0) return 0;
++    int64_t cap = (int64_t)((double)(budget_bytes - fixed) / per_tok);
++    cap = std::min<int64_t>(cap, cfg_.max_ctx);
++    cap -= cap % SPARSE_PAGE_SIZE;
++    if (cap < SPARSE_PAGE_SIZE) return 0;
++
++    park_cap_ = (int32_t)cap;
++    park_stage_ = alloc_gpu<uint8_t>(PARK_STAGE_BYTES, state_allocs_, total_vram_bytes_, stream_);
++    const int32_t park_pages = (park_cap_ + SPARSE_PAGE_SIZE - 1) / SPARSE_PAGE_SIZE;
++    for (int s = 0; s < N_LAYER_SLOTS; ++s) {
++        if (is_swa_slot(s)) continue;
++        KVCacheSlot & pk = park_kv_[s];
++        pk.cap     = park_cap_;
++        pk.kv_type = (int32_t)cfg_.kv_type;
++        pk.is_swa  = false;
++        pk.k_qs    = alloc_gpu<int8_t>((size_t)park_cap_ * N_HEAD_KV * qs_b, state_allocs_, total_vram_bytes_, stream_);
++        pk.k_d     = alloc_gpu<__half>((size_t)park_cap_ * N_HEAD_KV * d_halves, state_allocs_, total_vram_bytes_, stream_);
++        pk.v_qs    = alloc_gpu<int8_t>((size_t)park_cap_ * N_HEAD_KV * qs_b, state_allocs_, total_vram_bytes_, stream_);
++        pk.v_d     = alloc_gpu<__half>((size_t)park_cap_ * N_HEAD_KV * d_halves, state_allocs_, total_vram_bytes_, stream_);
++        pk.k_pos   = alloc_gpu<int32_t>((size_t)park_cap_, state_allocs_, total_vram_bytes_, stream_);
++        if (cfg_.sparse_pages > 0) {
++            if (!sparse_global_page_meta_alloc(park_sparse_[s], park_pages, cfg_.sparse_meta, stream_)) {
++                park_cap_ = 0;
++                return 0;
++            }
++            total_vram_bytes_ += sparse_global_page_meta_bytes(park_pages, cfg_.sparse_meta);
++        }
++    }
++    park_ents_.assign((size_t)max_entries, ParkEntry{});
++    park_max_ = max_entries;
++    for (ParkEntry & pe : park_ents_) {
++        for (int s = 0; s < N_LAYER_SLOTS; ++s) {
++            if (is_swa_slot(s)) {
++                KVCacheSlot & pk = pe.swa[s];
++                pk.cap     = cfg_.swa_cap;
++                pk.kv_type = (int32_t)cfg_.kv_type;
++                pk.is_swa  = true;
++                pk.k_qs    = alloc_gpu<int8_t>((size_t)cfg_.swa_cap * N_HEAD_KV * qs_b, state_allocs_, total_vram_bytes_, stream_);
++                pk.k_d     = alloc_gpu<__half>((size_t)cfg_.swa_cap * N_HEAD_KV * d_halves, state_allocs_, total_vram_bytes_, stream_);
++                pk.v_qs    = alloc_gpu<int8_t>((size_t)cfg_.swa_cap * N_HEAD_KV * qs_b, state_allocs_, total_vram_bytes_, stream_);
++                pk.v_d     = alloc_gpu<__half>((size_t)cfg_.swa_cap * N_HEAD_KV * d_halves, state_allocs_, total_vram_bytes_, stream_);
++                pk.k_pos   = alloc_gpu<int32_t>((size_t)cfg_.swa_cap, state_allocs_, total_vram_bytes_, stream_);
++            }
++            pe.sconv[s] = alloc_gpu<float>((size_t)N_SCONV_CHANNELS * N_CONV_HIST, state_allocs_, total_vram_bytes_, stream_);
++        }
++    }
++    HIP_CHECK(hipStreamSynchronize(stream_));
++    return park_cap_;
++}
++
++int32_t InklingEngine::parked_count() const {
++    int32_t n = 0;
++    for (const ParkEntry & pe : park_ents_) n += pe.rows > 0 ? 1 : 0;
++    return n;
++}
++
++bool InklingEngine::park_can_store(int32_t n) const {
++    if (park_cap_ <= 0 || n <= 0 || n > park_cap_ || parked_count() >= park_max_) return false;
++    int32_t rows = park_round_rows(n);
++    for (const ParkEntry & pe : park_ents_) rows += pe.rows;
++    return rows <= park_cap_;
++}
++
++int32_t InklingEngine::park_alloc(int32_t rows) {
++    std::vector<int32_t> order;
++    for (int32_t e = 0; e < park_max_; ++e) {
++        if (park_ents_[e].rows > 0) order.push_back(e);
++    }
++    std::sort(order.begin(), order.end(), [this](int32_t a, int32_t b) {
++        return park_ents_[a].row_off < park_ents_[b].row_off;
++    });
++    int32_t cursor = 0;
++    for (int32_t e : order) {
++        ParkEntry & pe = park_ents_[e];
++        if (pe.row_off != cursor) {
++            park_shift(pe.row_off, cursor, pe.rows);
++            pe.row_off = cursor;
++        }
++        cursor += pe.rows;
++    }
++    return cursor;
++}
++
++void InklingEngine::park_shift(int32_t from, int32_t to, int32_t rows) {
++    for (int s = 0; s < N_LAYER_SLOTS; ++s) {
++        if (is_swa_slot(s)) continue;
++        move_global_rows(park_kv_[s], park_sparse_[s], from, to, rows);
++    }
++}
++
++void InklingEngine::move_global_rows(KVCacheSlot & kv, const SparseGlobalPageMeta & pm, int32_t from, int32_t to, int32_t rows) {
++    const size_t qs_b = (cfg_.kv_type == KV_Q8_0) ? (size_t)HEAD_DIM : (size_t)(HEAD_DIM / 2);
++    const size_t d_b = ((cfg_.kv_type == KV_Q4_1) ? (size_t)(HEAD_DIM / 16) : (size_t)(HEAD_DIM / 32)) * sizeof(__half);
++    const size_t pages_from = (size_t)from / SPARSE_PAGE_SIZE;
++    const size_t pages_to = (size_t)to / SPARSE_PAGE_SIZE;
++    const size_t pages = (size_t)rows / SPARSE_PAGE_SIZE;
++    const size_t cap_qs = (size_t)kv.cap * qs_b;
++    const size_t cap_d = (size_t)kv.cap * d_b;
++    park_shift_region((uint8_t *)kv.k_qs, cap_qs, N_HEAD_KV, (size_t)from * qs_b, (size_t)to * qs_b, (size_t)rows * qs_b, park_stage_, stream_);
++    park_shift_region((uint8_t *)kv.k_d, cap_d, N_HEAD_KV, (size_t)from * d_b, (size_t)to * d_b, (size_t)rows * d_b, park_stage_, stream_);
++    park_shift_region((uint8_t *)kv.v_qs, cap_qs, N_HEAD_KV, (size_t)from * qs_b, (size_t)to * qs_b, (size_t)rows * qs_b, park_stage_, stream_);
++    park_shift_region((uint8_t *)kv.v_d, cap_d, N_HEAD_KV, (size_t)from * d_b, (size_t)to * d_b, (size_t)rows * d_b, park_stage_, stream_);
++    park_shift_region((uint8_t *)kv.k_pos, 0, 1, (size_t)from * sizeof(int32_t), (size_t)to * sizeof(int32_t), (size_t)rows * sizeof(int32_t), park_stage_, stream_);
++    if (cfg_.sparse_pages > 0) {
++        const size_t pmp = (size_t)pm.max_pages * HEAD_DIM;
++        if (pm.fmt == SPARSE_META_Q4) {
++            park_shift_region((uint8_t *)pm.k_qmm, pmp, N_HEAD_KV, pages_from * HEAD_DIM, pages_to * HEAD_DIM, pages * HEAD_DIM, park_stage_, stream_);
++        } else {
++            park_shift_region((uint8_t *)pm.k_min_q, pmp, N_HEAD_KV, pages_from * HEAD_DIM, pages_to * HEAD_DIM, pages * HEAD_DIM, park_stage_, stream_);
++            park_shift_region((uint8_t *)pm.k_max_q, pmp, N_HEAD_KV, pages_from * HEAD_DIM, pages_to * HEAD_DIM, pages * HEAD_DIM, park_stage_, stream_);
++        }
++        park_shift_region((uint8_t *)pm.k_mm_d, (size_t)pm.max_pages * sizeof(__half), N_HEAD_KV, pages_from * sizeof(__half), pages_to * sizeof(__half), pages * sizeof(__half), park_stage_, stream_);
++    }
++}
++
++void InklingEngine::park_copy_global(int32_t e, int32_t n, bool store, int32_t slot_row) {
++    const ParkEntry & pe = park_ents_[e];
++    const size_t off = (size_t)pe.row_off;
++    const size_t srow = (size_t)slot_row;
++    const size_t qs_b = (cfg_.kv_type == KV_Q8_0) ? (size_t)HEAD_DIM : (size_t)(HEAD_DIM / 2);
++    const size_t d_b = ((cfg_.kv_type == KV_Q4_1) ? (size_t)(HEAD_DIM / 16) : (size_t)(HEAD_DIM / 32)) * sizeof(__half);
++    const size_t rows = (size_t)n;
++    const size_t pages = (rows + SPARSE_PAGE_SIZE - 1) / SPARSE_PAGE_SIZE;
++    const size_t slot_page = srow / SPARSE_PAGE_SIZE;
++    const size_t pool_page = off / SPARSE_PAGE_SIZE;
++    for (int s = 0; s < N_LAYER_SLOTS; ++s) {
++        if (is_swa_slot(s)) continue;
++        KVCacheSlot & kv = kv_slots_[s];
++        const KVCacheSlot & pk = park_kv_[s];
++        park_copy((uint8_t *)kv.k_qs + srow * qs_b, (size_t)kv.cap * qs_b, (uint8_t *)pk.k_qs + off * qs_b, (size_t)pk.cap * qs_b, rows * qs_b, N_HEAD_KV, store, stream_);
++        park_copy((uint8_t *)kv.k_d + srow * d_b, (size_t)kv.cap * d_b, (uint8_t *)pk.k_d + off * d_b, (size_t)pk.cap * d_b, rows * d_b, N_HEAD_KV, store, stream_);
++        park_copy((uint8_t *)kv.v_qs + srow * qs_b, (size_t)kv.cap * qs_b, (uint8_t *)pk.v_qs + off * qs_b, (size_t)pk.cap * qs_b, rows * qs_b, N_HEAD_KV, store, stream_);
++        park_copy((uint8_t *)kv.v_d + srow * d_b, (size_t)kv.cap * d_b, (uint8_t *)pk.v_d + off * d_b, (size_t)pk.cap * d_b, rows * d_b, N_HEAD_KV, store, stream_);
++        park_copy((uint8_t *)(kv.k_pos + srow), 0, (uint8_t *)(pk.k_pos + off), 0, rows * sizeof(int32_t), 1, store, stream_);
++        if (cfg_.sparse_pages > 0) {
++            const SparseGlobalPageMeta & m = sparse_meta_[s];
++            const SparseGlobalPageMeta & pm = park_sparse_[s];
++            const size_t mp = (size_t)m.max_pages * HEAD_DIM;
++            const size_t pmp = (size_t)pm.max_pages * HEAD_DIM;
++            if (m.fmt == SPARSE_META_Q4) {
++                park_copy((uint8_t *)m.k_qmm + slot_page * HEAD_DIM, mp, (uint8_t *)pm.k_qmm + pool_page * HEAD_DIM, pmp, pages * HEAD_DIM, N_HEAD_KV, store, stream_);
++            } else {
++                park_copy((uint8_t *)m.k_min_q + slot_page * HEAD_DIM, mp, (uint8_t *)pm.k_min_q + pool_page * HEAD_DIM, pmp, pages * HEAD_DIM, N_HEAD_KV, store, stream_);
++                park_copy((uint8_t *)m.k_max_q + slot_page * HEAD_DIM, mp, (uint8_t *)pm.k_max_q + pool_page * HEAD_DIM, pmp, pages * HEAD_DIM, N_HEAD_KV, store, stream_);
++            }
++            park_copy((uint8_t *)(m.k_mm_d + slot_page), (size_t)m.max_pages * sizeof(__half), (uint8_t *)(pm.k_mm_d + pool_page), (size_t)pm.max_pages * sizeof(__half), pages * sizeof(__half), N_HEAD_KV, store, stream_);
++        }
++    }
++}
++
++void InklingEngine::park_copy_fixed(int32_t e, bool store) {
++    const ParkEntry & pe = park_ents_[e];
++    const size_t qs_b = (cfg_.kv_type == KV_Q8_0) ? (size_t)HEAD_DIM : (size_t)(HEAD_DIM / 2);
++    const size_t d_b = ((cfg_.kv_type == KV_Q4_1) ? (size_t)(HEAD_DIM / 16) : (size_t)(HEAD_DIM / 32)) * sizeof(__half);
++    const size_t sconv_bytes = (size_t)N_SCONV_CHANNELS * N_CONV_HIST * sizeof(float);
++    for (int s = 0; s < N_LAYER_SLOTS; ++s) {
++        KVCacheSlot & kv = kv_slots_[s];
++        if (kv.is_swa) {
++            const KVCacheSlot & pk = pe.swa[s];
++            park_copy((uint8_t *)kv.k_qs, 0, (uint8_t *)pk.k_qs, 0, (size_t)kv.cap * N_HEAD_KV * qs_b, 1, store, stream_);
++            park_copy((uint8_t *)kv.k_d, 0, (uint8_t *)pk.k_d, 0, (size_t)kv.cap * N_HEAD_KV * d_b, 1, store, stream_);
++            park_copy((uint8_t *)kv.v_qs, 0, (uint8_t *)pk.v_qs, 0, (size_t)kv.cap * N_HEAD_KV * qs_b, 1, store, stream_);
++            park_copy((uint8_t *)kv.v_d, 0, (uint8_t *)pk.v_d, 0, (size_t)kv.cap * N_HEAD_KV * d_b, 1, store, stream_);
++            park_copy((uint8_t *)kv.k_pos, 0, (uint8_t *)pk.k_pos, 0, (size_t)kv.cap * sizeof(int32_t), 1, store, stream_);
++        }
++        park_copy((uint8_t *)sconv_slots_[s].hist, 0, (uint8_t *)pe.sconv[s], 0, sconv_bytes, 1, store, stream_);
++    }
++}
++
++void InklingEngine::park_swap_fixed(int32_t e) {
++    ParkEntry & pe = park_ents_[e];
++    const size_t qs_b = (cfg_.kv_type == KV_Q8_0) ? (size_t)HEAD_DIM : (size_t)(HEAD_DIM / 2);
++    const size_t d_b = ((cfg_.kv_type == KV_Q4_1) ? (size_t)(HEAD_DIM / 16) : (size_t)(HEAD_DIM / 32)) * sizeof(__half);
++    const size_t sconv_bytes = (size_t)N_SCONV_CHANNELS * N_CONV_HIST * sizeof(float);
++    for (int s = 0; s < N_LAYER_SLOTS; ++s) {
++        KVCacheSlot & kv = kv_slots_[s];
++        if (kv.is_swa) {
++            KVCacheSlot & pk = pe.swa[s];
++            park_swap_region((uint8_t *)kv.k_qs, (uint8_t *)pk.k_qs, (size_t)kv.cap * N_HEAD_KV * qs_b, park_stage_, stream_);
++            park_swap_region((uint8_t *)kv.k_d, (uint8_t *)pk.k_d, (size_t)kv.cap * N_HEAD_KV * d_b, park_stage_, stream_);
++            park_swap_region((uint8_t *)kv.v_qs, (uint8_t *)pk.v_qs, (size_t)kv.cap * N_HEAD_KV * qs_b, park_stage_, stream_);
++            park_swap_region((uint8_t *)kv.v_d, (uint8_t *)pk.v_d, (size_t)kv.cap * N_HEAD_KV * d_b, park_stage_, stream_);
++            park_swap_region((uint8_t *)kv.k_pos, (uint8_t *)pk.k_pos, (size_t)kv.cap * sizeof(int32_t), park_stage_, stream_);
++        }
++        park_swap_region((uint8_t *)sconv_slots_[s].hist, (uint8_t *)pe.sconv[s], sconv_bytes, park_stage_, stream_);
++    }
++}
++
++bool InklingEngine::park_spare_fits(int32_t e, int32_t r0) const {
++    if (e < 0 || e >= park_max_ || park_ents_[e].rows <= 0) return false;
++    return (int64_t)r0 + park_round_rows(park_ents_[e].pos) <= (int64_t)cfg_.max_ctx;
++}
++
++void InklingEngine::park_fetch_spare(int32_t e, int32_t r0) {
++    park_copy_global(e, park_ents_[e].pos, false, r0);
++}
++
++bool InklingEngine::park_store_global(int32_t e, int32_t n) {
++    if (e < 0 || e >= park_max_ || park_ents_[e].rows > 0 || !park_can_store(n)) return false;
++    const int32_t rows = park_round_rows(n);
++    park_ents_[e].row_off = park_alloc(rows);
++    park_ents_[e].rows = rows;
++    park_ents_[e].pos = n;
++    park_copy_global(e, n, true, 0);
++    return true;
++}
++
++int32_t InklingEngine::park_slot0() {
++    const int32_t n = slot_pos_[0];
++    if (!park_can_store(n) || cur_pos_ != n) return -1;
++    int32_t e = 0;
++    while (park_ents_[e].rows > 0) ++e;
++    if (!park_store_global(e, n)) return -1;
++    park_copy_fixed(e, true);
++    return e;
++}
++
++void InklingEngine::park_move_spare(int32_t r0, int32_t p) {
++    if (r0 > 0) {
++        for (int s = 0; s < N_LAYER_SLOTS; ++s) {
++            if (is_swa_slot(s)) continue;
++            move_global_rows(kv_slots_[s], sparse_meta_[s], r0, 0, park_round_rows(p));
++        }
++    }
++    for (int s = 0; s < N_LAYER_SLOTS; ++s) {
++        if (!kv_slots_[s].is_swa) {
++            HIP_CHECK(hipMemsetAsync(kv_slots_[s].k_pos + p, 0xFF,
++                                     (size_t)(kv_slots_[s].cap - p) * sizeof(int32_t), stream_));
++        }
++    }
++    cur_pos_ = p;
++    slot_pos_[0] = p;
++}
++
++bool InklingEngine::restore_slot0_from_park(int32_t e) {
++    if (e < 0 || e >= park_max_) return false;
++    const int32_t p = park_ents_[e].pos;
++    if (park_ents_[e].rows <= 0 || p <= 0 || p > park_cap_) return false;
++    park_copy_global(e, p, false, 0);
++    park_copy_fixed(e, false);
++    for (int s = 0; s < N_LAYER_SLOTS; ++s) {
++        if (!kv_slots_[s].is_swa) {
++            HIP_CHECK(hipMemsetAsync(kv_slots_[s].k_pos + p, 0xFF,
++                                     (size_t)(kv_slots_[s].cap - p) * sizeof(int32_t), stream_));
++        }
++    }
++    cur_pos_ = p;
++    slot_pos_[0] = p;
++    park_drop_entry(e);
++    return true;
++}
++
+ bool InklingEngine::save_slot0_checkpoint(Slot0Checkpoint & out) const {
+     const int32_t pos = slot_pos_[0];
+     if (pos <= 0 || cur_pos_ != pos) return false;
+@@ -876,6 +1270,9 @@ void InklingEngine::record_layer(
+     const int phys = slot_to_phys(slot);
+     const auto & L = weights_.layers[phys];
+     const bool is_swa = L.is_swa;
++    const char * const cls = is_swa ? (L.is_nvfp4 ? ":swa:nvfp4" : ":swa:q8")
++                                    : (L.is_nvfp4 ? ":global:nvfp4" : ":global:q8");
++    sprof_.mark("attn_in", cls);
+     const size_t tok_embd_stride = (size_t)n_tokens * N_EMBD;
+ 
+     // Step 8A: row offsets of the [MAX_UBATCH, ...] activation buffers for the
+@@ -1217,6 +1614,7 @@ void InklingEngine::record_layer(
+         }
+     }
+ 
++    sprof_.mark("kv_prep", cls);
+     // 5 + 6. K/V shortconv+KV store AND Q/R prep+rel_table
+     float * hist_base = slot_sconv_hist(active_slot_, slot);
+     const KVCacheSlot cur_kv = slot_kv_view(active_slot_, slot);
+@@ -1238,6 +1636,18 @@ void InklingEngine::record_layer(
+             r_raw, q_stride, L.attn_rel_clip, L.attn_rel_bias,
+             q_prep_, rel_table_, /*apply_tau=*/!is_swa,
+             n_tokens, pos_start, d_meta, stream_);
++    } else if (verify_m_ > 0 && d_meta != nullptr) {
++        launch_verify_kv_prep_fused(
++            k_raw, k_stride, L.attn_k_conv, k_dyn, k_stride,
++            v_raw, v_stride, L.attn_v_conv, v_dyn, v_stride,
++            hist_base + 0 * N_CONV_HIST, hist_base + (size_t)N_KV * N_CONV_HIST,
++            cur_kv,
++            d_verify_raw_ + (size_t)slot * MAX_VERIFY_TOKENS * N_SCONV_CHANNELS, N_SCONV_CHANNELS,
++            q_raw, q_stride, L.attn_q_clip,
++            r_raw, L.attn_rel_clip, L.attn_rel_bias,
++            q_prep_, rel_table_, /*apply_tau=*/!is_swa,
++            n_tokens, d_meta, stream_);
++        if (vsync2) { HIP_CHECK(hipStreamSynchronize(stream_)); std::fprintf(stderr, "[v] slot=%d prep ok\n", slot); }
+     } else if (verify_m_ > 0) {
+         // Step 8B: exact sequential 4-tap shortconv across the m rows (per-channel
+         // in registers) + per-row RoPE/KV store + q/r prep; pos comes from
+@@ -1408,7 +1818,7 @@ void InklingEngine::record_layer(
+     if (verify_mode_) {
+         float * raw = d_verify_raw_ + ((size_t)slot * MAX_VERIFY_TOKENS + verify_row_) * N_SCONV_CHANNELS;
+         launch_mtp_copy_raw_pair(k_raw, k_stride, v_raw, v_stride, raw, stream_);
+-    } else if (verify_m_ > 0 && !batch_slots_active_) {
++    } else if (verify_m_ > 0 && !batch_slots_active_ && d_meta == nullptr) {
+         // Step 8C: one launch for all m rows (was one per row per layer slot).
+         launch_mtp_copy_raw_pair_mrows(
+             k_raw, k_stride, v_raw, v_stride,
+@@ -1448,6 +1858,7 @@ void InklingEngine::record_layer(
+         dump("reltab  ", rel_table_, (size_t)stage_rows * N_HEAD * N_REL_EXTENT);
+     }
+ 
++    sprof_.mark("attn", cls);
+     // 7. Native RDNA3 On-The-Fly RelBias FlashAttention + fused output FWHT-128 + sigmoid(qgate)
+     //    Global layers with --sparse-pages > 0 use Quest-style block-sparse attention
+     //    over the query-selected 64-position KV pages; SWA layers stay dense (window <= 1536).
+@@ -1836,6 +2247,7 @@ void InklingEngine::record_layer(
+         }
+     }
+ 
++    sprof_.mark("wo", cls);
+     // 8. Attention output projection wo + fused attn_post_conv + residual handling
+     const float * attn_res_add = nullptr;
+     if (ip % ATTN_RES_BLOCK_SIZE == 0) {
+@@ -1976,6 +2388,7 @@ void InklingEngine::record_layer(
+         }
+     }
+ 
++    sprof_.mark("ffn_in", cls);
+     // 9. MoE block: depth mix -> optional loop ctrl -> fused ffn_norm+router+topk -> experts -> ffn_post_conv+residual
+     if (!norm_router_done) {
+         const int n_states = (int)blocks.size() + 1;
+@@ -2112,6 +2525,7 @@ void InklingEngine::record_layer(
+             std::fclose(fp);
+         }
+     }
++    sprof_.mark("moe", cls);
+     float * ffn_hist = hist_base + (size_t)(2 * N_KV + N_EMBD) * N_CONV_HIST;
+     // Step 8A: raw pre-conv FFN input for the verify rollback (see wo_raw).
+     float * const ffn_raw = ((verify_mode_ || verify_m_ > 0) && !batch_slots_active_)
+@@ -2389,6 +2803,7 @@ void InklingEngine::record_layer(
+                 L.ffn_post_conv, ffn_hist, buf_ffn_inp_, cfg_.prefill_ubatch);
+         }
+     }
++    sprof_.mark("other", cls);
+ }
+ 
+ bool InklingEngine::set_fp8_prefill(int32_t mode) {
+@@ -2429,6 +2844,7 @@ void InklingEngine::record_forward_pass(
+     // in the non-MTP path: every offset below is a no-op).
+     const size_t o_embd = (size_t)row_slot * N_EMBD;
+     const size_t o_mix  = (size_t)row_slot * 4 * N_EMBD;
++    sprof_.mark("embed");
+     // 1. Input embedding -> buf_blk0_ (preserved because il=0 pushes it to blocks!)
+     // IMPORTANT: raw image embeddings MUST bypass tok_norm (per llama.cpp/src/models/inkling2.cpp).
+     if (d_raw_embeds != nullptr) {
+@@ -2572,6 +2988,7 @@ void InklingEngine::record_forward_pass(
+         if (dbg_sync) { HIP_CHECK(hipStreamSynchronize(stream_)); std::fprintf(stderr, "[dbg] post il=%d ok\n", il); }
+     }
+ 
++    sprof_.mark("final_norm");
+     // Final output mix + RMSNorm + lm_head + softcap
+     {
+         const int n_states = (int)blocks.size() + 1;
+@@ -2600,11 +3017,13 @@ void InklingEngine::record_forward_pass(
+     }
+ 
+     if (n_tokens == 1) {
++        sprof_.mark("lm_head");
+         if (cfg_.fdot2_lm > 0 && d_meta != nullptr) {
+             launch_soa_q8_gemv_fdot2(weights_.lm_head, buf_x_norm_ + o_embd, buf_logits_, stream_, 0);
+         } else {
+             launch_soa_q8_gemv(weights_.lm_head, buf_x_norm_ + o_embd, buf_logits_, stream_);
+         }
++        sprof_.mark("argmax");
+         if (d_meta != nullptr) {
+             // In-graph deterministic meta advance: lets N captured-graph executions chain
+             // back-to-back with zero host round-trips (single sync for the whole batch).
+@@ -2679,6 +3098,7 @@ void InklingEngine::clear_tap_hook() { tap_hook_ = nullptr; }
+ void InklingEngine::record_verify_pass(int m) {
+     const bool vsync = std::getenv("INKLING_VERIFY_SYNC") != nullptr;
+     verify_m_ = m;
++    sprof_.mark("gather");
+     // 1. embed the m verify rows from d_verify_meta_[r].token_id
+     launch_verify_gather_tokens(d_verify_meta_, d_token_ids_, m, stream_);
+     // 2. the exact decode layer stack with n_tokens = m (per-row meta drives
+@@ -2698,7 +3118,9 @@ void InklingEngine::record_verify_pass(int m) {
+         }
+     }
+     // 3. one m-row lm_head weight stream + per-row softcapped argmax
++    sprof_.mark("lm_head");
+     launch_soa_q8_gemv_fdot2_mrows(weights_.lm_head, buf_x_norm_, buf_logits_, m, stream_, 0);
++    sprof_.mark("argmax");
+     for (int r = 0; r < m; ++r) {
+         launch_logit_softcap_argmax(buf_logits_ + (size_t)r * VOCAB_UNPADDED, VOCAB_UNPADDED,
+                                     LOGIT_SOFTCAP, d_target_ + r, buf_router_scratch_, stream_);
+@@ -2734,6 +3156,8 @@ bool InklingEngine::verify_step(const int32_t * tokens, int m, int pos_start) {
+                      pos_start, cur_pos_);
+         return false;
+     }
++    StageProfScope prof(sprof_, StageKind::Verify, m);
++    prof.mark("other");
+     // The short-conv state must be recoverable when the round does not accept all rows.
+     if (m > 1) {
+         launch_mtp_save_hist(d_hist_ptrs_, d_hist_bak_, stream_);
+@@ -2778,6 +3202,7 @@ bool InklingEngine::verify_step(const int32_t * tokens, int m, int pos_start) {
+     }
+     verify_mode_ = false;
+     verify_row_  = 0;
++    prof.mark("lm_head");
+     if (mtp_batched_head_) {
+         launch_soa_q8_gemv_fdot2_mrows(weights_.lm_head, buf_x_norm_, buf_logits_, m, stream_, 0);
+     } else {
+@@ -2786,6 +3211,7 @@ bool InklingEngine::verify_step(const int32_t * tokens, int m, int pos_start) {
+                                      buf_logits_ + (size_t)r * VOCAB_UNPADDED, stream_, 0);
+         }
+     }
++    prof.mark("argmax");
+     for (int r = 0; r < m; ++r) {
+         launch_logit_softcap_argmax(buf_logits_ + (size_t)r * VOCAB_UNPADDED, VOCAB_UNPADDED,
+                                     LOGIT_SOFTCAP, d_target_ + r, buf_router_scratch_, stream_);
+@@ -3168,6 +3594,8 @@ int32_t InklingEngine::decode_step(int32_t token_id, std::vector<float> * out_lo
+     }
+ 
+     // Pinned staging: zero pageable-staging stalls before/after the graph.
++    StageProfScope prof(sprof_, StageKind::Decode);
++    prof.mark("other");
+     StepMeta * meta = h_meta_pinned_;
+     *meta = make_step_meta(token_id, cur_pos_, cfg_.swa_cap);
+     HIP_CHECK(hipMemcpyAsync(d_meta_, meta, sizeof(StepMeta), hipMemcpyHostToDevice, stream_));
+@@ -3226,6 +3654,8 @@ double InklingEngine::benchmark_decode_steps(int32_t start_token, int n_steps, s
+         if (cfg_.use_hip_graph) {
+             HIP_CHECK(hipGraphLaunch(decode_graph_exec_, stream_));
+         } else {
++            StageProfScope prof(sprof_, StageKind::Decode);
++            prof.mark("other");
+             record_forward_pass(1, pos0 + i, d_meta_, false);
+         }
+     }
+diff --git a/src/engine.hpp b/src/engine.hpp
+index 4f2f500..baea836 100644
+--- a/src/engine.hpp
++++ b/src/engine.hpp
+@@ -7,6 +7,8 @@
+ #include <cstdint>
+ #include <cstring>
+ #include <functional>
++#include <map>
++#include <utility>
+ #include <string>
+ #include <unordered_map>
+ #include <vector>
+@@ -128,6 +130,51 @@ struct EngineConfig {
+     int32_t prefill_ubatch = MAX_UBATCH;
+ };
+ 
++enum class StageKind { Decode, Verify, Drafter };
++
++class StageProf {
++public:
++    StageProf() = default;
++    StageProf(const StageProf &) = delete;
++    StageProf & operator=(const StageProf &) = delete;
++    ~StageProf();
++    void init(hipStream_t stream, bool graphs_on);
++    bool on() const { return on_; }
++    void begin(StageKind kind, int m);
++    void mark(const char * name, const char * sfx = "") {
++        if (active_) record(name, sfx);
++    }
++    void end();
++    void report() const;
++
++private:
++    struct Stat { double ms = 0.0; long passes = 0; };
++    struct Kind { long calls = 0; double ms = 0.0; std::map<std::string, Stat> stages; };
++    hipEvent_t event_at(size_t i);
++    void record(const char * name, const char * sfx);
++
++    bool        on_     = false;
++    bool        active_ = false;
++    hipStream_t stream_ = nullptr;
++    StageKind   kind_   = StageKind::Decode;
++    int         m_      = 0;
++    std::vector<hipEvent_t> events_;
++    std::vector<std::pair<const char *, const char *>> marks_;
++    std::map<std::string, Kind> kinds_;
++};
++
++class StageProfScope {
++public:
++    StageProfScope(StageProf & p, StageKind kind, int m = 0) : p_(p) { p_.begin(kind, m); }
++    ~StageProfScope() { p_.end(); }
++    StageProfScope(const StageProfScope &) = delete;
++    StageProfScope & operator=(const StageProfScope &) = delete;
++    void mark(const char * name, const char * sfx = "") { p_.mark(name, sfx); }
++
++private:
++    StageProf & p_;
++};
++
+ class InklingEngine {
+ public:
+     InklingEngine() = default;
+@@ -174,6 +221,7 @@ public:
+     const TokenizerData & tokenizer() const { return tok_; }
+     const ModelWeights  & weights()   const { return weights_; }
+     hipStream_t           stream()    const { return stream_; }
++    StageProf &           stage_prof()      { return sprof_; }
+     size_t total_vram_bytes() const { return total_vram_bytes_; }
+     // --cpu-embd: bytes of token_embd held in pinned, GPU-mapped host RAM (not in total_vram_bytes()).
+     size_t host_pinned_bytes() const { return weights_.host_pinned_bytes; }
+@@ -223,6 +271,23 @@ public:
+     bool save_slot0_checkpoint(Slot0Checkpoint & out) const;
+     bool restore_slot0_checkpoint(const Slot0Checkpoint & ckpt);
+ 
++    int32_t enable_park(size_t budget_bytes, int32_t max_entries);
++    int32_t park_capacity() const { return park_cap_; }
++    int32_t park_entries() const { return park_max_; }
++    int32_t parked_count() const;
++    int32_t parked_pos(int32_t e) const { return park_ents_[e].pos; }
++    bool park_can_store(int32_t n) const;
++    int32_t park_slot0();
++    bool restore_slot0_from_park(int32_t e);
++    static int32_t park_round_rows(int32_t n) { return (n + SPARSE_PAGE_SIZE - 1) / SPARSE_PAGE_SIZE * SPARSE_PAGE_SIZE; }
++    bool park_spare_fits(int32_t e, int32_t r0) const;
++    void park_swap_fixed(int32_t e);
++    void park_fetch_spare(int32_t e, int32_t r0);
++    bool park_store_global(int32_t e, int32_t n);
++    void park_move_spare(int32_t r0, int32_t p);
++    void park_drop_entry(int32_t e) { park_ents_[e].rows = 0; park_ents_[e].pos = 0; }
++    void park_drop() { for (ParkEntry & pe : park_ents_) { pe.rows = 0; pe.pos = 0; } }
++
+     // ========================================================================
+     // Step 8A: DSpark MTP speculative decoding support
+     // ========================================================================
+@@ -315,6 +380,7 @@ private:
+     ModelWeights  weights_;
+     TokenizerData tok_;
+     hipStream_t   stream_ = nullptr;
++    StageProf     sprof_;
+ 
+     // Persistent per-slot KV and short-conv states (48 virtual slots)
+     KVCacheSlot    kv_slots_[N_LAYER_SLOTS];
+@@ -457,6 +523,25 @@ private:
+     static constexpr size_t MAX_BATCH_GRAPHS = 64;
+     uint64_t       batch_graph_lru_seq_ = 0;
+     std::unordered_map<uint32_t, BatchGraphEntry> batch_graphs_;
++
++    struct ParkEntry {
++        int32_t pos = 0;
++        int32_t row_off = 0;
++        int32_t rows = 0;
++        KVCacheSlot swa[N_LAYER_SLOTS];
++        float * sconv[N_LAYER_SLOTS] = {};
++    };
++    int32_t park_cap_ = 0;
++    int32_t park_max_ = 0;
++    KVCacheSlot park_kv_[N_LAYER_SLOTS];
++    SparseGlobalPageMeta park_sparse_[N_LAYER_SLOTS];
++    std::vector<ParkEntry> park_ents_;
++    uint8_t * park_stage_ = nullptr;
++    int32_t park_alloc(int32_t rows);
++    void park_shift(int32_t from, int32_t to, int32_t rows);
++    void move_global_rows(KVCacheSlot & kv, const SparseGlobalPageMeta & pm, int32_t from, int32_t to, int32_t rows);
++    void park_copy_global(int32_t e, int32_t n, bool store, int32_t slot_row);
++    void park_copy_fixed(int32_t e, bool store);
+ };
+ 
+ } // namespace inkling
+diff --git a/src/kernels_core.hip b/src/kernels_core.hip
+index 87cbc99..03873cc 100644
+--- a/src/kernels_core.hip
++++ b/src/kernels_core.hip
+@@ -1709,8 +1709,7 @@ static __device__ __forceinline__ void store_kv_quantized(
+ // 1 Wave32 (32 lanes) per KV head (128 channels = 4 contiguous channels/lane).
+ // Single-pass channel-owned streaming across all t = 0..n_tokens-1 with inline sconv_hist update!
+ template <bool HAS_DYN, bool IS_V>
+-__launch_bounds__(32, 8)
+-static __global__ void sconv_kv_store_q8_kernel(
++static __device__ __forceinline__ void sconv_kv_store_q8_body(
+         const float    * __restrict__ raw_kv,
+         int                           raw_stride,
+         const float    * __restrict__ conv_w,
+@@ -1720,9 +1719,11 @@ static __global__ void sconv_kv_store_q8_kernel(
+         KVCacheSlot                   kv_slot,
+         int                           n_tokens,
+         int                           pos_start,
+-        const StepMeta * __restrict__ d_meta) {
+-    const int h    = blockIdx.x; // 0..7
+-    const int lane = threadIdx.x; // 0..31
++        const StepMeta * __restrict__ d_meta,
++        float          * __restrict__ raw_copy,
++        int                           raw_copy_stride,
++        int                           h,
++        int                           lane) {
+     if (n_tokens <= 0) {
+         return;
+     }
+@@ -1751,6 +1752,9 @@ static __global__ void sconv_kv_store_q8_kernel(
+     for (int t = 0; t < n_tokens; ++t) {
+         const float4 rt4 = *(const float4 *)(raw_kv + (size_t)t * raw_stride + c_base);
+         const float x3[4] = { rt4.x, rt4.y, rt4.z, rt4.w };
++        if (raw_copy != nullptr) {
++            *(float4 *)(raw_copy + (size_t)t * raw_copy_stride + (IS_V ? N_KV : 0) + c_base) = rt4;
++        }
+ 
+         float4 d_dyn;
+         if constexpr (HAS_DYN) {
+@@ -1815,6 +1819,24 @@ static __global__ void sconv_kv_store_q8_kernel(
+     }
+ }
+ 
++template <bool HAS_DYN, bool IS_V>
++__launch_bounds__(32, 8)
++static __global__ void sconv_kv_store_q8_kernel(
++        const float    * __restrict__ raw_kv,
++        int                           raw_stride,
++        const float    * __restrict__ conv_w,
++        const float    * __restrict__ dyn_taps,
++        int                           dyn_stride,
++        float          * __restrict__ sconv_hist,
++        KVCacheSlot                   kv_slot,
++        int                           n_tokens,
++        int                           pos_start,
++        const StepMeta * __restrict__ d_meta) {
++    sconv_kv_store_q8_body<HAS_DYN, IS_V>(
++        raw_kv, raw_stride, conv_w, dyn_taps, dyn_stride, sconv_hist, kv_slot,
++        n_tokens, pos_start, d_meta, nullptr, 0, blockIdx.x, threadIdx.x);
++}
++
+ // Single-launch Dual K+V Time-Chunked ShortConv + Clip/RMSNorm + FWHT-128 + Q8_0/Q4_1/Q4_0 SoA KV Store:
+ // grid = (N_HEAD_KV=8, 2, n_tchunks), block = 32 (1 Wave32 per (KV head, K/V, time chunk)).
+ // At M=512 with T_CHUNK=16: 8 * 2 * 32 = 512 blocks = 5.33 warps/CU across all 96 CUs!
+@@ -1945,8 +1967,7 @@ static __global__ void sconv_kv_dual_prefill_kernel(
+ // 6. Q Clip + Tau + FWHT-128 AND R Clip + Tau + RelBias Table + Fused Decode
+ // ============================================================================
+ // 1 Wave32 per (token, head) -> 128 elements (4 per lane)
+-__launch_bounds__(128, 4)
+-static __global__ void q_prep_fwht128_kernel(
++static __device__ __forceinline__ void q_prep_fwht128_body(
+         const float    * __restrict__ q_in,
+         int                           q_stride,
+         const float    * __restrict__ q_clip_w,
+@@ -1954,14 +1975,16 @@ static __global__ void q_prep_fwht128_kernel(
+         bool                          apply_tau,
+         int                           n_tokens,
+         int                           pos_start,
+-        const StepMeta * __restrict__ d_meta) {
+-    const int warp_global = (blockIdx.x * (blockDim.x >> 5)) + (threadIdx.x >> 5);
++        const StepMeta * __restrict__ d_meta,
++        int                           block_x,
++        int                           tid) {
++    const int warp_global = block_x * 4 + (tid >> 5);
+     const int total_rows  = n_tokens * N_HEAD;
+     if (warp_global >= total_rows) {
+         return;
+     }
+ 
+-    const int lane = threadIdx.x & 31;
++    const int lane = tid & 31;
+     const int t    = warp_global / N_HEAD;
+     const int h    = warp_global - t * N_HEAD;
+ 
+@@ -1996,6 +2019,20 @@ static __global__ void q_prep_fwht128_kernel(
+     ((float4 *)(q_out + (size_t)warp_global * HEAD_DIM))[lane] = v;
+ }
+ 
++__launch_bounds__(128, 4)
++static __global__ void q_prep_fwht128_kernel(
++        const float    * __restrict__ q_in,
++        int                           q_stride,
++        const float    * __restrict__ q_clip_w,
++        float          * __restrict__ q_out,
++        bool                          apply_tau,
++        int                           n_tokens,
++        int                           pos_start,
++        const StepMeta * __restrict__ d_meta) {
++    q_prep_fwht128_body(q_in, q_stride, q_clip_w, q_out, apply_tau, n_tokens, pos_start, d_meta,
++                        blockIdx.x, threadIdx.x);
++}
++
+ // Fast decode r_prep_reltable: grid = 32 blocks, block = 128 threads.
+ // Each block owns 32 consecutive distances, loads R[24][16] & rel_bias[32][16] with 1 sync,
+ // and computes all 24 heads x 32 distances with ZERO inner __syncthreads()!
+@@ -2074,8 +2111,7 @@ static __global__ void r_prep_reltable_decode_kernel(
+ //   - Warp w (0..3) owns 16 rows (r_base = w * 16 .. w * 16 + 15).
+ //   - Lane l (0..31) owns 4 contiguous distances (d_loc = l * 4 .. l * 4 + 3) in registers!
+ //   - Inner loop reads s_r[r][k] via uniform warp broadcast (0 bank conflicts!) and writes 128-bit float4 coalesced stores!
+-__launch_bounds__(128, 4)
+-static __global__ void r_prep_reltable_prefill_kernel(
++static __device__ __forceinline__ void r_prep_reltable_prefill_body(
+         const float    * __restrict__ r_in,
+         int                           r_stride,
+         const float    * __restrict__ r_clip_w,
+@@ -2085,19 +2121,21 @@ static __global__ void r_prep_reltable_prefill_kernel(
+         int                           n_tokens,
+         int                           pos_start,
+         int                           max_dist,
+-        const StepMeta * __restrict__ d_meta) {
++        const StepMeta * __restrict__ d_meta,
++        int                           block_x,
++        int                           block_y,
++        int                           tid) {
+     constexpr int BR = 64;
+     constexpr int BD = 128;
+ 
+-    const int d0         = blockIdx.x * BD;
+-    const int row0       = blockIdx.y * BR;
++    const int d0         = block_x * BD;
++    const int row0       = block_y * BR;
+     const int total_rows = n_tokens * N_HEAD;
+     if (d0 >= max_dist || row0 >= total_rows) {
+         return;
+     }
+ 
+-    const int tid     = threadIdx.x; // 0..127
+-    const int warp_id = tid >> 5;    // 0..3
++        const int warp_id = tid >> 5;    // 0..3
+     const int lane    = tid & 31;    // 0..31
+ 
+     __shared__ alignas(16) float s_r[BR][N_REL + 1];
+@@ -2194,6 +2232,23 @@ static __global__ void r_prep_reltable_prefill_kernel(
+     }
+ }
+ 
++__launch_bounds__(128, 4)
++static __global__ void r_prep_reltable_prefill_kernel(
++        const float    * __restrict__ r_in,
++        int                           r_stride,
++        const float    * __restrict__ r_clip_w,
++        const float    * __restrict__ rel_bias_w,
++        float          * __restrict__ rel_table_out,
++        bool                          apply_tau,
++        int                           n_tokens,
++        int                           pos_start,
++        int                           max_dist,
++        const StepMeta * __restrict__ d_meta) {
++    r_prep_reltable_prefill_body(r_in, r_stride, r_clip_w, rel_bias_w, rel_table_out, apply_tau,
++                                 n_tokens, pos_start, max_dist, d_meta,
++                                 blockIdx.x, blockIdx.y, threadIdx.x);
++}
++
+ // Super-Fused Multi-CTA Decode Kernel (72 blocks x 128 threads):
+ //   0..23:  Q prep (q_clip_w -> L2 clip -> tau -> FWHT-128 -> q_out)
+ //   24..31: K sconv_kv_store_q8 (Head-Major KV + k_pos + sconv_hist)
+@@ -3967,6 +4022,87 @@ void launch_q_r_prep_and_reltable(
+     }
+ }
+ 
++template <bool HAS_DYN>
++__launch_bounds__(128, 4)
++static __global__ void verify_kv_prep_fused_kernel(
++        const float * __restrict__ k_raw, int k_stride, const float * __restrict__ k_conv_w, const float * __restrict__ k_dyn, int k_dyn_stride,
++        const float * __restrict__ v_raw, int v_stride, const float * __restrict__ v_conv_w, const float * __restrict__ v_dyn, int v_dyn_stride,
++        float       * __restrict__ hist_k, float * __restrict__ hist_v,
++        KVCacheSlot                kv_slot,
++        float       * __restrict__ raw_copy, int raw_copy_stride,
++        const float * __restrict__ q_in, int q_stride, const float * __restrict__ q_clip_w,
++        const float * __restrict__ r_in, const float * __restrict__ r_clip_w, const float * __restrict__ rel_bias_w,
++        float       * __restrict__ q_out,
++        float       * __restrict__ rel_table_out,
++        bool                       apply_tau,
++        int                        n_tokens,
++        int                        n_q_blocks,
++        int                        n_r_blocks_x,
++        const StepMeta * __restrict__ d_meta) {
++    int bx = blockIdx.x;
++    const int tid = threadIdx.x;
++    if (bx < 2 * N_HEAD_KV) {
++        if (tid >= 32) {
++            return;
++        }
++        const int h = bx >> 1;
++        if ((bx & 1) == 0) {
++            sconv_kv_store_q8_body<HAS_DYN, false>(
++                k_raw, k_stride, k_conv_w, k_dyn, k_dyn_stride, hist_k, kv_slot,
++                n_tokens, 0, d_meta, raw_copy, raw_copy_stride, h, tid);
++        } else {
++            sconv_kv_store_q8_body<HAS_DYN, true>(
++                v_raw, v_stride, v_conv_w, v_dyn, v_dyn_stride, hist_v, kv_slot,
++                n_tokens, 0, d_meta, raw_copy, raw_copy_stride, h, tid);
++        }
++        return;
++    }
++    bx -= 2 * N_HEAD_KV;
++    if (bx < n_q_blocks) {
++        q_prep_fwht128_body(q_in, q_stride, q_clip_w, q_out, apply_tau, n_tokens, 0, d_meta, bx, tid);
++        return;
++    }
++    bx -= n_q_blocks;
++    r_prep_reltable_prefill_body(r_in, q_stride, r_clip_w, rel_bias_w, rel_table_out, apply_tau,
++                                 n_tokens, 0, N_REL_EXTENT, d_meta,
++                                 bx % n_r_blocks_x, bx / n_r_blocks_x, tid);
++}
++
++void launch_verify_kv_prep_fused(
++        const float * k_raw, int k_stride, const float * k_conv_w, const float * k_dyn, int k_dyn_stride,
++        const float * v_raw, int v_stride, const float * v_conv_w, const float * v_dyn, int v_dyn_stride,
++        float       * hist_k, float * hist_v,
++        KVCacheSlot   kv_slot,
++        float       * raw_copy, int raw_copy_stride,
++        const float * q_in, int q_stride, const float * q_clip_w,
++        const float * r_in, const float * r_clip_w, const float * rel_bias_w,
++        float       * q_out,
++        float       * rel_table_out,
++        bool          apply_tau,
++        int           n_tokens,
++        const StepMeta * d_meta,
++        hipStream_t   stream) {
++    if (n_tokens <= 0) {
++        return;
++    }
++    const int total_q_rows = n_tokens * N_HEAD;
++    const int n_q_blocks   = (total_q_rows + 3) / 4;
++    const int n_r_blocks_x = (N_REL_EXTENT + 127) / 128;
++    const int n_r_blocks_y = (total_q_rows + 63) / 64;
++    const int grid = 2 * N_HEAD_KV + n_q_blocks + n_r_blocks_x * n_r_blocks_y;
++    if (k_dyn != nullptr) {
++        hipLaunchKernelGGL(HIP_KERNEL_NAME(verify_kv_prep_fused_kernel<true>), dim3(grid), dim3(128), 0, stream,
++            k_raw, k_stride, k_conv_w, k_dyn, k_dyn_stride, v_raw, v_stride, v_conv_w, v_dyn, v_dyn_stride,
++            hist_k, hist_v, kv_slot, raw_copy, raw_copy_stride, q_in, q_stride, q_clip_w,
++            r_in, r_clip_w, rel_bias_w, q_out, rel_table_out, apply_tau, n_tokens, n_q_blocks, n_r_blocks_x, d_meta);
++    } else {
++        hipLaunchKernelGGL(HIP_KERNEL_NAME(verify_kv_prep_fused_kernel<false>), dim3(grid), dim3(128), 0, stream,
++            k_raw, k_stride, k_conv_w, k_dyn, k_dyn_stride, v_raw, v_stride, v_conv_w, v_dyn, v_dyn_stride,
++            hist_k, hist_v, kv_slot, raw_copy, raw_copy_stride, q_in, q_stride, q_clip_w,
++            r_in, r_clip_w, rel_bias_w, q_out, rel_table_out, apply_tau, n_tokens, n_q_blocks, n_r_blocks_x, d_meta);
++    }
++}
++
+ void launch_qkvr_prep_prefill(
+         const float * q_in, int q_stride, const float * q_clip_w,
+         const float * r_in, int r_stride, const float * r_clip_w, const float * rel_bias_w,
+diff --git a/src/kernels_decode_fused.hip b/src/kernels_decode_fused.hip
+index 727f8e9..94ccc0a 100644
+--- a/src/kernels_decode_fused.hip
++++ b/src/kernels_decode_fused.hip
+@@ -2188,8 +2188,7 @@ void launch_mix_dual_ctrl_qkv3_norm_decode_mrows(
+                                               tmp_gate, out_norm, 1, eps, stream, scratch);
+         return;
+     }
+-    if (n_states0 > 5 || n_states1 > 5 || n_q0 > 4 || n_q1 > 4 || scratch == nullptr ||
+-        !nib_grid_coresident((const void *)mix_dual_ctrl_qkv3_norm_decode_kernel<true>, 288, 96 * nrows, 4)) {
++    if (n_states0 > 5 || n_states1 > 5 || n_q0 > 4 || n_q1 > 4 || scratch == nullptr) {
+         for (int r = 0; r < nrows; ++r) {
+             const float * st0[MAX_RES_BLOCKS];
+             const float * st1[MAX_RES_BLOCKS];
+@@ -2208,32 +2207,57 @@ void launch_mix_dual_ctrl_qkv3_norm_decode_mrows(
+         }
+         return;
+     }
+-    const float * cur[3] = {
+-        out1,
+-        out1 + (size_t)(n_q1 >= 3 ? 1 : 0) * N_EMBD,
+-        out1 + (size_t)(n_q1 >= 3 ? 2 : 0) * N_EMBD
+-    };
+-    const float * msg_base = out0;
+-    DecStatePtrs s0, s1;
+-    extract_states(states0, n_states0, s0);
+-    extract_states(states1, n_states1, s1);
+-    DecPtr3 cur3;
+-    cur3.p[0] = cur[0]; cur3.p[1] = cur[1]; cur3.p[2] = cur[2];
+-    DecHalfPtr3 wd3, wg3, wf3;
+-    DecNormPtr3 wn3;
+-    DecMutPtr3 on3;
+-    for (int i = 0; i < 3; ++i) {
+-        wd3.p[i] = w_down[i];
+-        wg3.p[i] = w_gain[i];
+-        wf3.p[i] = w_forget[i];
+-        wn3.p[i] = w_norm ? w_norm[i] : nullptr;
+-        on3.p[i] = out_norm[i];
++    int group = nrows;
++    while (group > 1 &&
++           !nib_grid_coresident((const void *)mix_dual_ctrl_qkv3_norm_decode_kernel<true>, 288, 96 * group, 4)) {
++        --group;
++    }
++    for (int r0 = 0; r0 < nrows; r0 += group) {
++        const int k = (nrows - r0 < group) ? (nrows - r0) : group;
++        const float * st0[MAX_RES_BLOCKS];
++        const float * st1[MAX_RES_BLOCKS];
++        for (int i = 0; i < n_states0; ++i) st0[i] = states0[i] + (size_t)r0 * N_EMBD;
++        for (int i = 0; i < n_states1; ++i) st1[i] = states1[i] + (size_t)r0 * N_EMBD;
++        float * on_r[3];
++        for (int j = 0; j < 3; ++j) {
++            on_r[j] = (out_norm[j] != nullptr) ? (out_norm[j] + (size_t)r0 * N_EMBD) : nullptr;
++        }
++        float * out0g = out0 + (size_t)r0 * 4 * N_EMBD;
++        float * out1g = out1 + (size_t)r0 * 3 * N_EMBD;
++        float * gateg = tmp_gate + (size_t)r0 * 3 * LOOP_GATE_RANK;
++        if (k == 1) {
++            launch_mix_dual_ctrl_qkv3_norm_decode(
++                query0, n_q0, st0, n_states0, out0g,
++                query1, n_q1, st1, n_states1, out1g,
++                w_down, w_gain, w_forget, w_norm, gateg, on_r, 1, eps, stream, scratch);
++            continue;
++        }
++        const float * cur[3] = {
++            out1g,
++            out1g + (size_t)(n_q1 >= 3 ? 1 : 0) * N_EMBD,
++            out1g + (size_t)(n_q1 >= 3 ? 2 : 0) * N_EMBD
++        };
++        DecStatePtrs s0, s1;
++        extract_states(st0, n_states0, s0);
++        extract_states(st1, n_states1, s1);
++        DecPtr3 cur3;
++        cur3.p[0] = cur[0]; cur3.p[1] = cur[1]; cur3.p[2] = cur[2];
++        DecHalfPtr3 wd3, wg3, wf3;
++        DecNormPtr3 wn3;
++        DecMutPtr3 on3;
++        for (int i = 0; i < 3; ++i) {
++            wd3.p[i] = w_down[i];
++            wg3.p[i] = w_gain[i];
++            wf3.p[i] = w_forget[i];
++            wn3.p[i] = w_norm ? w_norm[i] : nullptr;
++            on3.p[i] = on_r[i];
++        }
++        mix_dual_ctrl_qkv3_norm_decode_kernel<true><<<dim3(96, k), 288, 0, stream>>>(
++            query0, n_q0, s0, n_states0, out0g,
++            query1, n_q1, s1, n_states1, out1g,
++            cur3, out0g, wd3, wg3, wf3, wn3, gateg, on3, eps, scratch,
++            4 * N_EMBD, 3 * N_EMBD);
+     }
+-    mix_dual_ctrl_qkv3_norm_decode_kernel<true><<<dim3(96, nrows), 288, 0, stream>>>(
+-        query0, n_q0, s0, n_states0, out0,
+-        query1, n_q1, s1, n_states1, out1,
+-        cur3, msg_base, wd3, wg3, wf3, wn3, tmp_gate, on3, eps, scratch,
+-        4 * N_EMBD, 3 * N_EMBD);
+ }
+ 
+ void launch_mix_ffn_norm_router_topk_decode_v2_mrows(
+diff --git a/src/kernels_step7j_fdot2.hip b/src/kernels_step7j_fdot2.hip
+index 368e666..150deab 100644
+--- a/src/kernels_step7j_fdot2.hip
++++ b/src/kernels_step7j_fdot2.hip
+@@ -1302,7 +1302,7 @@ gemv_fdot2_mrows_kernel(QkvSeg s0, int m, int ystride) {
+     constexpr int RPB = NWARPS * RPW;
+     constexpr int NX4 = K / 4;
+     constexpr int PER = (NX4 + NWARPS * 32 - 1) / (NWARPS * 32);
+-    constexpr int XROW = NB * 16; // half2 per row of the staged activations
++    constexpr int XROW = NB * Q8H_STRIDE; // half2 per row of the staged activations (padded: conflict-free LDS reads)
+ 
+     __shared__ __half2 s_x[M * XROW];
+ 
+@@ -1336,7 +1336,7 @@ gemv_fdot2_mrows_kernel(QkvSeg s0, int m, int ystride) {
+         for (int i = 0; i < PER; ++i) {
+             const int idx = threadIdx.x + i * (NWARPS * 32);
+             if (idx < NX4) {
+-                const int base = r * XROW + (idx >> 3) * 16 + (idx & 7) * 2;
++                const int base = r * XROW + (idx >> 3) * Q8H_STRIDE + (idx & 7) * 2;
+                 s_x[base]     = __floats2half2_rn(xv[i].x, xv[i].y);
+                 s_x[base + 1] = __floats2half2_rn(xv[i].z, xv[i].w);
+             }
+@@ -1392,7 +1392,7 @@ gemv_fdot2_mrows_kernel(QkvSeg s0, int m, int ystride) {
+             #pragma unroll
+             for (int r = 0; r < M; ++r) {
+                 if (r >= m) break;
+-                const uint4 * xb = reinterpret_cast<const uint4 *>(s_x + r * XROW + blk * 16);
++                const uint4 * xb = reinterpret_cast<const uint4 *>(s_x + r * XROW + blk * Q8H_STRIDE);
+                 float p = 0.0f, q = 0.0f;
+                 p = q8_word_dot_fdot2((uint32_t) w0.x, xb[0].x, xb[0].y, p);
+                 q = q8_word_dot_fdot2((uint32_t) w1.x, xb[2].x, xb[2].y, q);
+diff --git a/src/main.cpp b/src/main.cpp
+index 6fe6139..b27aea4 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -384,7 +384,12 @@ bool mtp_generate(MtpSession & s, int32_t anchor, int n_gen, std::vector<int32_t
+         const int P = eng.current_pos();
+         // ---- draft --------------------------------------------------------
+         (void)hipEventRecord(ev0, eng.stream());
+-        DSparkDraft d = s.drafter->draft(cur_anchor, P);
++        DSparkDraft d;
++        {
++            StageProfScope dprof(eng.stage_prof(), StageKind::Drafter);
++            dprof.mark("draft");
++            d = s.drafter->draft(cur_anchor, P);
++        }
+         (void)hipEventRecord(ev1, eng.stream());
+         (void)hipStreamSynchronize(eng.stream());
+         float draft_ms = 0.0f;
+@@ -450,7 +455,11 @@ bool mtp_generate(MtpSession & s, int32_t anchor, int n_gen, std::vector<int32_t
+         const int32_t next = target[acc];
+         const int commit = acc + 1;
+         eng.verify_rollback(P, commit, m);
+-        s.drafter->commit(eng.taps(), commit, P);
++        {
++            StageProfScope dprof(eng.stage_prof(), StageKind::Drafter);
++            dprof.mark("commit");
++            s.drafter->commit(eng.taps(), commit, P);
++        }
+ 
+         for (int r = 0; r < acc; ++r) {
+             if (emitted >= n_gen) break;
+@@ -1849,6 +1858,7 @@ int main(int argc, char ** argv) {
+         scfg.default_top_p = serve_default_top_p;
+         scfg.default_min_p = serve_default_min_p;
+         scfg.default_top_k = serve_default_top_k;
++        if (const char * env_api_key = std::getenv("NIB_API_KEY")) scfg.api_key = env_api_key;
+ 
+         return run_http_server(eng, bpe, drafter_ptr, vision_ptr, scfg);
+     }
+diff --git a/src/server.cpp b/src/server.cpp
+index 28fa960..f5fcb0b 100644
+--- a/src/server.cpp
++++ b/src/server.cpp
+@@ -28,6 +28,7 @@
+ #include <filesystem>
+ #include <fstream>
+ #include <functional>
++#include <unordered_map>
+ #include <map>
+ #include <memory>
+ #include <mutex>
+@@ -529,6 +530,17 @@ static void send_http_response(int fd, int status, const char * status_text,
+     if (!body.empty()) (void)send_all(fd, body);
+ }
+ 
++static bool constant_time_equal(const std::string & a, const std::string & b) {
++    unsigned char diff = (a.size() == b.size()) ? 0 : 1;
++    const size_t n = std::max(a.size(), b.size());
++    for (size_t i = 0; i < n; ++i) {
++        const unsigned char x = (i < a.size()) ? (unsigned char)a[i] : 0;
++        const unsigned char y = (i < b.size()) ? (unsigned char)b[i] : 0;
++        diff |= (unsigned char)(x ^ y);
++    }
++    return diff == 0;
++}
++
+ static bool send_sse_headers(int fd) {
+     const std::string hdr =
+         "HTTP/1.1 200 OK\r\n"
+@@ -1358,6 +1370,8 @@ struct GenResult {
+     int prompt_tokens = 0;
+     int completion_tokens = 0;
+     int cache_hit_tokens = 0;
++    int park_state = 0;
++    int park_tokens = 0;
+     int slot = 0;
+     int slot_span = 1;
+     double prompt_ms = 0.0;
+@@ -1367,6 +1381,9 @@ struct GenResult {
+     double mtp_avg_accepted = 0.0;
+     double mtp_draft_ms = 0.0;
+     double mtp_verify_ms = 0.0;
++    int ngram_rounds = 0;
++    int ngram_drafted = 0;
++    int ngram_accepted = 0;
+ };
+ 
+ // One segment of a slot's cached multimodal prologue (see slot_mm_prologue_).
+@@ -1398,6 +1415,9 @@ struct ActivityRecord {
+     double mtp_tok_per_round = 0.0;
+     double mtp_draft_ms = 0.0;
+     double mtp_verify_ms = 0.0;
++    int ngram_rounds = 0;
++    int ngram_drafted = 0;
++    int ngram_accepted = 0;
+ };
+ 
+ struct LogEntry {
+@@ -1413,6 +1433,63 @@ enum JobState {
+     JOB_DONE       = 3,
+ };
+ 
++struct NgramIndex {
++    int min_len = 3;
++    std::vector<int32_t> hist;
++    std::unordered_map<uint64_t, int32_t> last_end;
++    int32_t prev_end = -1;
++
++    void reset(int n) {
++        min_len = n;
++        hist.clear();
++        last_end.clear();
++        prev_end = -1;
++    }
++
++    uint64_t key_at(size_t end) const {
++        uint64_t h = 1469598103934665603ull;
++        for (size_t k = end + 1 - (size_t)min_len; k <= end; ++k) {
++            h = (h ^ (uint64_t)(uint32_t)hist[k]) * 1099511628211ull;
++        }
++        return h;
++    }
++
++    void push(int32_t tok) {
++        hist.push_back(tok);
++        const size_t end = hist.size() - 1;
++        if ((int)hist.size() < min_len) {
++            prev_end = -1;
++            return;
++        }
++        const uint64_t h = key_at(end);
++        const auto it = last_end.find(h);
++        prev_end = (it == last_end.end()) ? -1 : it->second;
++        last_end[h] = (int32_t)end;
++    }
++
++    int candidate(int32_t * out, int max_len, int & match) const {
++        match = 0;
++        if (prev_end < 0) return 0;
++        const int32_t end = (int32_t)hist.size() - 1;
++        int k = 0;
++        while (k < 32 && prev_end - k >= 0 && hist[prev_end - k] == hist[end - k]) ++k;
++        match = k;
++        if (k < min_len) return 0;
++        const int len = std::min(max_len, (int)(end - prev_end));
++        for (int i = 0; i < len; ++i) out[i] = hist[prev_end + 1 + i];
++        return len;
++    }
++};
++
++struct NgramState {
++    NgramIndex index;
++    int long_streak = 0;
++    int long_off = 0;
++    int rounds = 0;
++    int drafted = 0;
++    int accepted = 0;
++};
++
+ struct StreamJob {
+     // Immutable request inputs (populated by HTTP thread before enqueue)
+     std::string req_id;
+@@ -1450,6 +1527,7 @@ struct StreamJob {
+     bool waiting_expand = false;
+     int32_t expand_needed_pos = 0;
+     int prefill_offset = 0;
++    std::vector<float> prefill_logits;
+     size_t seg_idx = 0;
+     int seg_offset = 0;
+     std::vector<int32_t> cur_seg_toks;
+@@ -1459,6 +1537,8 @@ struct StreamJob {
+     int32_t cur_tok = -1;
+     int sched_prompt_tokens = 0;
+     int sched_cache_hit_tokens = 0;
++    int park_state = 0;
++    int park_tokens = 0;
+     int sched_completion_tokens = 0;
+     std::chrono::steady_clock::time_point t_prefill_start;
+     std::chrono::steady_clock::time_point t_decode_start;
+@@ -1468,6 +1548,7 @@ struct StreamJob {
+     long mtp_accepted = 0;
+     double mtp_sum_draft = 0.0;
+     double mtp_sum_verify = 0.0;
++    NgramState ng;
+ 
+     // Producer-consumer handoff (GPU scheduler -> HTTP thread)
+     std::mutex q_mu;
+@@ -1482,6 +1563,8 @@ struct StreamJob {
+     std::string finish_reason = "length";
+     int final_prompt_tokens = 0;
+     int final_cache_hit_tokens = 0;
++    int final_park_state = 0;
++    int final_park_tokens = 0;
+     int final_slot = 0;
+     int final_slot_span = 1;
+     double final_prompt_ms = 0.0;
+@@ -1491,8 +1574,30 @@ struct StreamJob {
+     double final_mtp_avg_accepted = 0.0;
+     double final_mtp_draft_ms = 0.0;
+     double final_mtp_verify_ms = 0.0;
++    int final_ng_rounds = 0;
++    int final_ng_drafted = 0;
++    int final_ng_accepted = 0;
+ };
+ 
++struct Slot0Snap {
++    std::vector<int32_t> toks;
++    bool valid = false;
++    uint64_t last_used = 0;
++    int span = 0;
++    bool drafter_in_sync = false;
++    bool ckpt_valid = false;
++    bool ckpt_drafter_valid = false;
++    int ckpt_span = 0;
++    std::vector<int32_t> ckpt_toks;
++    std::vector<float> ckpt_logits;
++    InklingEngine::Slot0Checkpoint ckpt_eng;
++    SpecDrafter::Checkpoint ckpt_drafter;
++};
++
++static const char * park_state_name(int s) {
++    return s == 2 ? "restored" : (s == 1 ? "parked" : "none");
++}
++
+ class InklingServer {
+ public:
+     InklingServer(InklingEngine & eng, const BpeTokenizer & bpe,
+@@ -1515,6 +1620,13 @@ public:
+         id_eot_              = bpe_.token_id("<|endoftext|>");
+         id_invoke_tool_json_ = bpe_.token_id("<|content_invoke_tool_json|>");
+         id_invoke_tool_text_ = bpe_.token_id("<|content_invoke_tool_text|>");
++        if (const char * ev = std::getenv("NIB_NGRAM"); ev != nullptr && ev[0] != '\0') ngram_on_ = std::atoi(ev) != 0;
++        if (const char * ev = std::getenv("NIB_NGRAM_MIN"); ev != nullptr && ev[0] != '\0') ngram_min_ = std::clamp(std::atoi(ev), 1, 8);
++        if (const char * ev = std::getenv("NIB_NGRAM_MAX"); ev != nullptr && ev[0] != '\0') ngram_max_ = std::clamp(std::atoi(ev), 1, MAX_VERIFY_TOKENS - 1);
++        if (const char * ev = std::getenv("NIB_NGRAM_LONG"); ev != nullptr && ev[0] != '\0') ngram_long_ = std::clamp(std::atoi(ev), 1, 32);
++        std::printf("[ngram] %s min=%d max=%d long=%d (prompt-lookup drafts for solo MTP rounds)\n",
++                    ngram_on_ ? "ON" : "OFF", ngram_min_, ngram_max_, ngram_long_);
++        std::fflush(stdout);
+         char buf[384];
+         std::snprintf(buf, sizeof(buf),
+                       "Server initialized: model=%s ctx=%d req_max_ctx=%d slots=%d(%d/slot%s) kv=%s sparse_pages=%d mtp=%s(ctx=%d) vision=%s vram=%.2f GiB",
+@@ -1523,6 +1635,7 @@ public:
+                       cfg_.kv_type_name.c_str(), cfg_.sparse_pages, drafter_ ? "ON" : "OFF",
+                       drafter_ ? drafter_->ctx() : 0, vision_ ? "ON" : "OFF", total_vram_gib());
+         add_log("INFO", buf);
++        init_park();
+     }
+ 
+     ~InklingServer() {
+@@ -1593,6 +1706,21 @@ public:
+             ::close(fd);
+             return;
+         }
++        if (!cfg_.api_key.empty() && !(req.method == "GET" && req.path == "/health")) {
++            const std::string bearer = "Bearer ";
++            auto it_auth = req.headers.find("authorization");
++            auto it_key = req.headers.find("x-api-key");
++            const bool authorized =
++                (it_auth != req.headers.end() && it_auth->second.rfind(bearer, 0) == 0 &&
++                 constant_time_equal(it_auth->second.substr(bearer.size()), cfg_.api_key)) ||
++                (it_key != req.headers.end() && constant_time_equal(it_key->second, cfg_.api_key));
++            if (!authorized) {
++                send_http_response(fd, 401, "Unauthorized", "application/json",
++                    "{\"error\":{\"message\":\"Incorrect API key provided.\",\"type\":\"invalid_request_error\",\"param\":null,\"code\":\"invalid_api_key\"}}");
++                ::close(fd);
++                return;
++            }
++        }
+         if (req.method == "GET" &&
+             (req.path == "/" || req.path == "/index.html" ||
+              req.path == "/ui" || req.path.rfind("/ui/", 0) == 0)) {
+@@ -1735,6 +1863,24 @@ public:
+             ::close(fd);
+             return;
+         }
++        if (req.method == "GET" && req.path == "/slots") {
++            std::ostringstream oss;
++            oss << "[";
++            {
++                std::lock_guard<std::mutex> slk(sched_mu_);
++                for (int c = 0; c < eng_.num_slots(); ++c) {
++                    if (c > 0) oss << ",";
++                    oss << "{\"id\":" << c
++                        << ",\"is_processing\":" << (active_slots_pub_[c] != nullptr ? "true" : "false")
++                        << ",\"slot_span\":" << slot_span_pub_[c]
++                        << ",\"n_ctx\":" << eng_.slot_ctx() << "}";
++                }
++            }
++            oss << "]";
++            send_http_response(fd, 200, "OK", "application/json", oss.str());
++            ::close(fd);
++            return;
++        }
+         if (req.method == "GET" && req.path == "/v1/models") {
+             const NibDeviceInfo & dev_info = nib_device_info(0);
+             const int32_t req_ctx = request_max_ctx();
+@@ -1802,6 +1948,9 @@ public:
+                     << ",\"mtp_tok_per_round\":" << a.mtp_tok_per_round
+                     << ",\"mtp_draft_ms\":" << a.mtp_draft_ms
+                     << ",\"mtp_verify_ms\":" << a.mtp_verify_ms
++                    << ",\"ngram_rounds\":" << a.ngram_rounds
++                    << ",\"ngram_drafted\":" << a.ngram_drafted
++                    << ",\"ngram_accepted\":" << a.ngram_accepted
+                     << ",\"finish_reason\":" << json_str(a.finish_reason) << "}";
+             }
+             oss << "]}";
+@@ -2083,6 +2232,9 @@ private:
+         rec.mtp_tok_per_round = gr.mtp_tok_per_round;
+         rec.mtp_draft_ms = gr.mtp_draft_ms;
+         rec.mtp_verify_ms = gr.mtp_verify_ms;
++        rec.ngram_rounds = gr.ngram_rounds;
++        rec.ngram_drafted = gr.ngram_drafted;
++        rec.ngram_accepted = gr.ngram_accepted;
+         std::lock_guard<std::mutex> tlk(telemetry_mu_);
+         rec.id = ++total_requests_;
+         total_prompt_tokens_ += (uint64_t)std::max(0, gr.prompt_tokens);
+@@ -2125,6 +2277,7 @@ private:
+         if (drafter_) drafter_->reset();
+         drafter_in_sync_ = (drafter_ != nullptr);
+         clear_slot0_checkpoint();
++        drop_park();
+         for (int c = 0; c < MAX_CONCURRENT_SLOTS; ++c) {
+             clear_slot_cache(c);
+             slot_last_used_[c] = 0;
+@@ -2157,15 +2310,16 @@ private:
+         const double pps = (gr.prompt_ms > 0.0 && prefilled_tokens > 0)
+             ? ((double)prefilled_tokens / (gr.prompt_ms / 1000.0)) : 0.0;
+         const double tps = (gr.predicted_ms > 0.0) ? ((double)gr.completion_tokens / (gr.predicted_ms / 1000.0)) : 0.0;
+-        char buf[544];
++        char buf[640];
+         std::snprintf(buf, sizeof(buf),
+             "{\"prompt_ms\":%.2f,\"prompt_per_second\":%.2f,\"predicted_ms\":%.2f,"
+-            "\"predicted_per_second\":%.2f,\"cache_hit_tokens\":%d,\"slot\":%d,\"slot_span\":%d,"
++            "\"predicted_per_second\":%.2f,\"cache_hit_tokens\":%d,\"park\":\"%s\",\"park_tokens\":%d,\"slot\":%d,\"slot_span\":%d,"
+             "\"mtp_used\":%s,\"mtp_tok_per_round\":%.3f,\"mtp_avg_accepted\":%.3f,"
+-            "\"mtp_draft_ms\":%.3f,\"mtp_verify_ms\":%.3f}",
+-            gr.prompt_ms, pps, gr.predicted_ms, tps, gr.cache_hit_tokens, gr.slot, gr.slot_span,
++            "\"mtp_draft_ms\":%.3f,\"mtp_verify_ms\":%.3f,\"ngram_rounds\":%d,\"ngram_drafted\":%d,\"ngram_accepted\":%d}",
++            gr.prompt_ms, pps, gr.predicted_ms, tps, gr.cache_hit_tokens, park_state_name(gr.park_state),
++            gr.park_tokens, gr.slot, gr.slot_span,
+             gr.mtp_used ? "true" : "false", gr.mtp_tok_per_round, gr.mtp_avg_accepted,
+-            gr.mtp_draft_ms, gr.mtp_verify_ms);
++            gr.mtp_draft_ms, gr.mtp_verify_ms, gr.ngram_rounds, gr.ngram_drafted, gr.ngram_accepted);
+         return buf;
+     }
+ 
+@@ -2217,15 +2371,202 @@ private:
+         slot_cache_span_[c] = 0;
+     }
+ 
++    void init_park() {
++        const char * ev = std::getenv("NIB_PARK");
++        const bool env_off = ev != nullptr && ev[0] != '\0' && std::atoi(ev) == 0;
++        if (env_off || eng_.num_slots() != 1 || (drafter_ != nullptr && drafter_->kind() != SpecDrafter::DFLASH2)) {
++            std::printf("[park] parked conversation cache disabled\n");
++            std::fflush(stdout);
++            return;
++        }
++        int park_n = 4;
++        if (const char * mx = std::getenv("NIB_PARK_MAX"); mx != nullptr && mx[0] != '\0') {
++            park_n = std::min(16, std::max(1, std::atoi(mx)));
++        }
++        park_min_ = 4096;
++        if (const char * pm = std::getenv("NIB_PARK_MIN_TOKENS"); pm != nullptr && pm[0] != '\0') {
++            park_min_ = std::min<int64_t>(131072, std::max(0, std::atoi(pm)));
++        }
++        if (drafter_ != nullptr && !drafter_->park_init(park_n)) {
++            std::printf("[park] parked conversation cache disabled (drafter park allocation failed)\n");
++            std::fflush(stdout);
++            return;
++        }
++        size_t dev_free_b = 0, dev_total_b = 0;
++        if (hipMemGetInfo(&dev_free_b, &dev_total_b) != hipSuccess) return;
++        const size_t margin = (size_t)768 << 20;
++        size_t budget = dev_free_b > margin ? dev_free_b - margin : 0;
++        if (const char * mib = std::getenv("NIB_PARK_MIB"); mib != nullptr && mib[0] != '\0') {
++            budget = std::min(budget, (size_t)std::max(0, std::atoi(mib)) << 20);
++        }
++        park_cap_ = eng_.enable_park(budget, park_n);
++        park_on_ = park_cap_ > 0;
++        park_snaps_.assign(park_on_ ? (size_t)park_n : 0, Slot0Snap{});
++        std::printf("[park] parked conversation cache %s: capacity %d tokens shared by up to %d conversations in %.0f MiB VRAM (margin %.0f MiB) min=%lld\n",
++                    park_on_ ? "ON" : "OFF", park_cap_, park_on_ ? park_n : 0, (double)budget / (1024.0 * 1024.0),
++                    (double)margin / (1024.0 * 1024.0), (long long)park_min_);
++        std::fflush(stdout);
++    }
++
++    bool slot0_parkable() const {
++        if (!park_on_ || !slot_cache_valid_[0] || !slot_mm_prologue_[0].empty()) return false;
++        const int64_t n = slot_cached_total(0);
++        return n > 0 && n >= park_min_ && n <= (int64_t)park_cap_ && (int64_t)eng_.slot_pos(0) == n;
++    }
++
++    void swap_slot0_host(Slot0Snap & s) {
++        std::swap(slot_cached_toks_[0], s.toks);
++        std::swap(slot_cache_valid_[0], s.valid);
++        std::swap(slot_cache_span_[0], s.span);
++        std::swap(drafter_in_sync_, s.drafter_in_sync);
++        std::swap(slot0_ckpt_valid_, s.ckpt_valid);
++        std::swap(slot0_ckpt_drafter_valid_, s.ckpt_drafter_valid);
++        std::swap(slot0_ckpt_span_, s.ckpt_span);
++        std::swap(slot0_ckpt_toks_, s.ckpt_toks);
++        std::swap(slot0_ckpt_logits_, s.ckpt_logits);
++        std::swap(slot0_ckpt_eng_, s.ckpt_eng);
++        std::swap(slot0_ckpt_drafter_, s.ckpt_drafter);
++    }
++
++    void drop_park() {
++        for (Slot0Snap & s : park_snaps_) s = Slot0Snap{};
++        eng_.park_drop();
++    }
++
++    int park_lru_victim(int keep) const {
++        int v = -1;
++        for (int e = 0; e < (int)park_snaps_.size(); ++e) {
++            if (e == keep || !park_snaps_[e].valid) continue;
++            if (v < 0 || park_snaps_[e].last_used < park_snaps_[v].last_used) v = e;
++        }
++        return v;
++    }
++
++    void park_make_room(int64_t n, int keep) {
++        while (!eng_.park_can_store((int32_t)n)) {
++            const int v = park_lru_victim(keep);
++            if (v < 0) return;
++            park_snaps_[v] = Slot0Snap{};
++            eng_.park_drop_entry(v);
++        }
++    }
++
++    void park_slot0_on_evict(StreamJob & job) {
++        if (!slot0_parkable()) return;
++        if (!slot0_ckpt_mm_prologue_.empty()) clear_slot0_checkpoint();
++        const int64_t n = slot_cached_total(0);
++        park_make_room(n, -1);
++        const int e = eng_.park_slot0();
++        if (e < 0) return;
++        if (drafter_ != nullptr) drafter_->park_store(e);
++        const bool drafter_sync = drafter_ != nullptr && drafter_in_sync_ && drafter_->length() == (int)n;
++        Slot0Snap & s = park_snaps_[e];
++        swap_slot0_host(s);
++        s.drafter_in_sync = drafter_sync;
++        s.last_used = ++park_clock_;
++        job.park_state = 1;
++        job.park_tokens = (int)n;
++    }
++
++    bool restore_park_into_slot0(int e) {
++        const bool keep = slot0_parkable();
++        const int64_t n0 = keep ? slot_cached_total(0) : 0;
++        const int32_t r0 = keep ? InklingEngine::park_round_rows((int32_t)n0) : 0;
++        const bool drafter_sync = keep && drafter_ != nullptr && drafter_in_sync_ && drafter_->length() == (int)n0;
++        if (eng_.park_spare_fits(e, r0)) {
++            const int32_t p = eng_.parked_pos(e);
++            eng_.park_swap_fixed(e);
++            const bool drafter_ok = drafter_ != nullptr && drafter_->park_swap(e);
++            eng_.park_fetch_spare(e, r0);
++            eng_.park_drop_entry(e);
++            swap_slot0_host(park_snaps_[e]);
++            if (drafter_ != nullptr && !drafter_ok) drafter_in_sync_ = false;
++            Slot0Snap out = std::move(park_snaps_[e]);
++            park_snaps_[e] = Slot0Snap{};
++            if (keep) {
++                park_make_room(n0, -1);
++                if (eng_.park_store_global(e, (int32_t)n0)) {
++                    out.drafter_in_sync = drafter_sync && drafter_ok;
++                    out.last_used = ++park_clock_;
++                    park_snaps_[e] = std::move(out);
++                }
++            }
++            eng_.park_move_spare(r0, p);
++            slot_mm_prologue_[0].clear();
++            slot0_ckpt_mm_prologue_.clear();
++            return true;
++        }
++        int f = -1;
++        if (keep) {
++            park_make_room(n0, e);
++            f = eng_.park_slot0();
++            if (f >= 0 && drafter_ != nullptr) drafter_->park_store(f);
++        }
++        Slot0Snap out;
++        swap_slot0_host(out);
++        if (f >= 0) {
++            out.drafter_in_sync = drafter_sync;
++            out.last_used = ++park_clock_;
++            park_snaps_[f] = std::move(out);
++        }
++        if (!eng_.restore_slot0_from_park(e)) return false;
++        if (drafter_ != nullptr) drafter_->park_restore(e);
++        swap_slot0_host(park_snaps_[e]);
++        slot_mm_prologue_[0].clear();
++        slot0_ckpt_mm_prologue_.clear();
++        park_snaps_[e] = Slot0Snap{};
++        return true;
++    }
++
++    int match_park_entry(int e, const StreamJob & cand, int * resume_seg, int * resume_off, bool * via_ckpt) const {
++        *resume_seg = 0;
++        *resume_off = 0;
++        *via_ckpt = false;
++        const Slot0Snap & s = park_snaps_[e];
++        const int64_t total = (int64_t)s.toks.size();
++        if (total <= 0 || (int64_t)eng_.parked_pos(e) != total) return 0;
++        const int full = match_prefix_against({}, s.toks, total, cand, resume_seg, resume_off, false);
++        if (full > 0) return full;
++        if (!s.ckpt_valid || s.ckpt_toks.empty()) return 0;
++        const int part = match_prefix_against({}, s.ckpt_toks, (int64_t)s.ckpt_toks.size(),
++                                              cand, resume_seg, resume_off, !s.ckpt_logits.empty());
++        if (part > 0) *via_ckpt = true;
++        return part;
++    }
++
++    int match_park(const StreamJob & cand, int * entry, int * resume_seg, int * resume_off, bool * via_ckpt) const {
++        *entry = -1;
++        *resume_seg = 0;
++        *resume_off = 0;
++        *via_ckpt = false;
++        if (!park_on_ || cand.has_images) return 0;
++        int best = 0;
++        for (int e = 0; e < (int)park_snaps_.size(); ++e) {
++            if (!park_snaps_[e].valid) continue;
++            int rs = 0, ro = 0;
++            bool vc = false;
++            const int len = match_park_entry(e, cand, &rs, &ro, &vc);
++            if (len > best) {
++                best = len;
++                *entry = e;
++                *resume_seg = rs;
++                *resume_off = ro;
++                *via_ckpt = vc;
++            }
++        }
++        return best;
++    }
++
+     void clear_slot0_checkpoint() {
+         slot0_ckpt_valid_ = false;
+         slot0_ckpt_drafter_valid_ = false;
+         slot0_ckpt_span_ = 0;
+         slot0_ckpt_mm_prologue_.clear();
+         slot0_ckpt_toks_.clear();
++        slot0_ckpt_logits_.clear();
+     }
+ 
+-    void save_slot0_checkpoint() {
++    void save_slot0_checkpoint(const std::vector<float> & logits) {
+         if (!slot_cache_valid_[0]) return;
+         const int64_t n = slot_cached_total(0);
+         if (n < SLOT0_CKPT_MIN_TOKENS || (int64_t)eng_.slot_pos(0) != n) return;
+@@ -2233,6 +2574,7 @@ private:
+         slot0_ckpt_mm_prologue_ = slot_mm_prologue_[0];
+         slot0_ckpt_toks_ = slot_cached_toks_[0];
+         slot0_ckpt_span_ = std::max(1, slot_cache_span_[0]);
++        slot0_ckpt_logits_ = logits;
+         slot0_ckpt_drafter_valid_ = false;
+         if (drafter_ != nullptr && drafter_in_sync_ && drafter_->length() == (int)n) {
+             slot0_ckpt_drafter_valid_ = drafter_->save_checkpoint(slot0_ckpt_drafter_);
+@@ -2245,7 +2587,8 @@ private:
+                                     int64_t total,
+                                     const StreamJob & cand,
+                                     int * resume_seg,
+-                                    int * resume_off) {
++                                    int * resume_off,
++                                    bool exact_ok) {
+         *resume_seg = 0;
+         *resume_off = 0;
+         if (total <= 0) return 0;
+@@ -2253,7 +2596,7 @@ private:
+         if (!cand.has_images) {
+             if (!pro.empty()) return 0;
+             const int n = (int)tail.size();
+-            if ((int)cand.prompt_toks.size() <= n) return 0;
++            if ((int)cand.prompt_toks.size() < n + (exact_ok ? 0 : 1)) return 0;
+             if (!std::equal(tail.begin(), tail.end(), cand.prompt_toks.begin())) return 0;
+             return n;
+         }
+@@ -2305,7 +2648,8 @@ private:
+         const int64_t total = prefix_total_tokens(slot0_ckpt_mm_prologue_, slot0_ckpt_toks_);
+         if (total <= 0 || (int64_t)eng_.slot_pos(0) < total) return 0;
+         return match_prefix_against(slot0_ckpt_mm_prologue_, slot0_ckpt_toks_, total,
+-                                    cand, resume_seg, resume_off);
++                                    cand, resume_seg, resume_off,
++                                    !cand.has_images && !slot0_ckpt_logits_.empty());
+     }
+ 
+     void update_cache_span(int c) {
+@@ -2339,7 +2683,7 @@ private:
+         const int64_t total = slot_cached_total(c);
+         if (total <= 0 || (int64_t)eng_.slot_pos(c) != total) return 0;
+         return match_prefix_against(slot_mm_prologue_[c], slot_cached_toks_[c], total,
+-                                    cand, resume_seg, resume_off);
++                                    cand, resume_seg, resume_off, false);
+     }
+ 
+     // Populate matched image token counts from slot c's cached prologue once a hit is chosen.
+@@ -2487,11 +2831,16 @@ private:
+             if (reason != nullptr) job->finish_reason = reason;
+             job->final_prompt_tokens = job->sched_prompt_tokens;
+             job->final_cache_hit_tokens = job->sched_cache_hit_tokens;
++            job->final_park_state = job->park_state;
++            job->final_park_tokens = job->park_tokens;
+             job->final_slot = (c >= 0) ? c : 0;
+             job->final_slot_span = std::max(1, job->span);
+             job->final_prompt_ms = job->sched_prompt_ms;
+             job->final_predicted_ms = pred_ms;
+             job->final_mtp_used = job->sched_mtp_used;
++            job->final_ng_rounds = job->ng.rounds;
++            job->final_ng_drafted = job->ng.drafted;
++            job->final_ng_accepted = job->ng.accepted;
+             if (job->mtp_rounds > 0) {
+                 job->final_mtp_avg_accepted  = (double)job->mtp_accepted / (double)job->mtp_rounds;
+                 job->final_mtp_tok_per_round = 1.0 + job->final_mtp_avg_accepted;
+@@ -2534,6 +2883,7 @@ private:
+             finish_job(job, "length");
+             return false;
+         }
++        if (ngram_on_) job->ng.index.push(tok);
+         job->cur_tok = tok;
+         return true;
+     }
+@@ -2546,6 +2896,8 @@ private:
+             int chosen_span = 1;
+             bool chosen_prefix_hit = false;
+             bool chosen_ckpt_rollback = false;
++            bool chosen_park_hit = false;
++            int chosen_park_e = -1;
+             int chosen_prefix_len = 0;
+             int chosen_resume_seg = 0;
+             int chosen_resume_off = 0;
+@@ -2608,6 +2960,8 @@ private:
+                     int best_hit_seg  = 0;
+                     int best_hit_off  = 0;
+                     bool best_hit_ckpt = false;
++                    bool best_hit_park = false;
++                    int best_hit_park_e = -1;
+                     int best_free_slot = -1;
+                     int64_t best_free_score = INT64_MIN;
+ 
+@@ -2678,6 +3032,22 @@ private:
+                             }
+                         }
+ 
++                        if (c == 0 && park_on_ && !cand->has_images) {
++                            int pe = -1, prs = 0, pro = 0;
++                            bool pck = false;
++                            const int pln = match_park(*cand, &pe, &prs, &pro, &pck);
++                            if (pln > best_hit_len) {
++                                best_hit_len  = pln;
++                                best_hit_slot = 0;
++                                best_hit_span = min_span;
++                                best_hit_seg  = prs;
++                                best_hit_off  = pro;
++                                best_hit_ckpt = pck;
++                                best_hit_park = true;
++                                best_hit_park_e = pe;
++                            }
++                        }
++
+                         // Compute placement score for cold / eviction admission
+                         int64_t score = 0;
+                         if (strictly_solo && c == 0) {
+@@ -2758,6 +3128,8 @@ private:
+                         chosen_span = best_hit_span;
+                         chosen_prefix_hit = true;
+                         chosen_ckpt_rollback = best_hit_ckpt;
++                        chosen_park_hit = best_hit_park;
++                        chosen_park_e = best_hit_park_e;
+                         chosen_prefix_len = best_hit_len;
+                         chosen_resume_seg = best_hit_seg;
+                         chosen_resume_off = best_hit_off;
+@@ -2769,6 +3141,7 @@ private:
+                         chosen_span = min_span;
+                         chosen_prefix_hit = false;
+                         chosen_ckpt_rollback = false;
++                        chosen_park_hit = false;
+                         chosen_prefix_len = 0;
+                         chosen_idx = idx;
+                         break;
+@@ -2863,7 +3236,14 @@ private:
+ 
+                 if (chosen_prefix_hit) {
+                     bool hit_ok = true;
+-                    if (chosen_ckpt_rollback) {
++                    if (chosen_park_hit) {
++                        hit_ok = restore_park_into_slot0(chosen_park_e);
++                        if (hit_ok) {
++                            next_job->park_state = 2;
++                            next_job->park_tokens = chosen_prefix_len;
++                        }
++                    }
++                    if (hit_ok && chosen_ckpt_rollback) {
+                         const int32_t old_pos = eng_.slot_pos(0);
+                         auto t_rb0 = std::chrono::steady_clock::now();
+                         hit_ok = eng_.restore_slot0_checkpoint(slot0_ckpt_eng_);
+@@ -2900,11 +3280,15 @@ private:
+                     if (hit_ok) {
+                         next_job->sched_cache_hit_tokens = chosen_prefix_len;
+                         next_job->prefill_offset = chosen_prefix_len;
++                        if (chosen_ckpt_rollback && chosen_prefix_len == (int)next_job->prompt_toks.size()) {
++                            next_job->prefill_logits = slot0_ckpt_logits_;
++                        }
+                     } else {
+                         chosen_prefix_hit = false;
+                     }
+                 }
+                 if (!chosen_prefix_hit) {
++                    if (chosen_slot == 0) park_slot0_on_evict(*next_job);
+                     eng_.reset_slot(chosen_slot, chosen_span);
+                     clear_slot_cache(chosen_slot);
+                     if (chosen_slot == 0) {
+@@ -2981,6 +3365,7 @@ private:
+                     next_job->cur_vis_gen = 0;
+                 } else {
+                     next_job->sched_prompt_tokens = 0; // accumulated as segments are encoded
++                    if (chosen_slot == 0) park_slot0_on_evict(*next_job);
+                     eng_.reset_slot(chosen_slot, chosen_span);
+                     clear_slot_cache(chosen_slot);
+                     if (chosen_slot == 0) {
+@@ -3010,6 +3395,10 @@ private:
+ 
+         if (!job->has_images) {
+             const int total = (int)job->prompt_toks.size();
++            if (job->prefill_offset == total && !job->prefill_logits.empty()) {
++                begin_decoding(job, job->prefill_logits);
++                return;
++            }
+             const int rem = total - job->prefill_offset;
+             const int chunk = std::min(eng_.prefill_ubatch(), rem);
+             const bool is_last = (job->prefill_offset + chunk == total);
+@@ -3019,7 +3408,7 @@ private:
+                     if (job->waiting_expand) return; // paused until neighbor drains
+                     eng_.reset_slot(c, 1);
+                     clear_slot_cache(c);
+-                    if (c == 0) { clear_slot0_checkpoint(); if (drafter_) { drafter_->reset(); drafter_in_sync_ = true; } }
++                    if (c == 0) { clear_slot0_checkpoint(); drop_park(); if (drafter_) { drafter_->reset(); drafter_in_sync_ = true; } }
+                     finish_job(job, "stop", true, 400, "Prompt exceeds context window",
+                                context_overflow_error_json(request_max_ctx(), total));
+                     return;
+@@ -3031,7 +3420,7 @@ private:
+                                          is_last, is_last ? &logits : nullptr)) {
+                 eng_.reset_slot(c, 1);
+                 clear_slot_cache(c);
+-                if (c == 0) { clear_slot0_checkpoint(); if (drafter_) { drafter_->reset(); drafter_in_sync_ = true; } }
++                if (c == 0) { clear_slot0_checkpoint(); drop_park(); if (drafter_) { drafter_->reset(); drafter_in_sync_ = true; } }
+                 finish_job(job, "stop", true, 500, "Engine prefill failed");
+                 return;
+             }
+@@ -3044,15 +3433,9 @@ private:
+                 slot_cache_valid_[c] = true;
+                 update_cache_span(c);
+                 if (c == 0 && total >= SLOT0_CKPT_MIN_TOKENS) {
+-                    save_slot0_checkpoint();
++                    save_slot0_checkpoint(logits);
+                 }
+-                job->sched_prompt_ms = std::chrono::duration<double, std::milli>(
+-                    std::chrono::steady_clock::now() - job->t_prefill_start).count();
+-                job->t_decode_start = std::chrono::steady_clock::now();
+-                job->state = JOB_DECODING;
+-                job->live_state.store(JOB_DECODING, std::memory_order_relaxed);
+-                int32_t first_tok = sample_logits(logits, job->sp, job->rng);
+-                (void)emit_token(job, first_tok, /*mark_prefill_ready=*/true);
++                begin_decoding(job, logits);
+             }
+             return;
+         }
+@@ -3078,7 +3461,7 @@ private:
+                         if (job->waiting_expand) return;
+                         eng_.reset_slot(c, 1);
+                         clear_slot_cache(c);
+-                        if (c == 0) { clear_slot0_checkpoint(); if (drafter_) { drafter_->reset(); drafter_in_sync_ = true; } }
++                        if (c == 0) { clear_slot0_checkpoint(); drop_park(); if (drafter_) { drafter_->reset(); drafter_in_sync_ = true; } }
+                         finish_job(job, "stop", true, 400, "Multimodal prompt exceeds context window",
+                                    context_overflow_error_json(request_max_ctx(), job->sched_prompt_tokens));
+                         return;
+@@ -3100,7 +3483,7 @@ private:
+                                              is_last_overall, is_last_overall ? &logits : nullptr)) {
+                     eng_.reset_slot(c, 1);
+                     clear_slot_cache(c);
+-                    if (c == 0) { clear_slot0_checkpoint(); if (drafter_) { drafter_->reset(); drafter_in_sync_ = true; } }
++                    if (c == 0) { clear_slot0_checkpoint(); drop_park(); if (drafter_) { drafter_->reset(); drafter_in_sync_ = true; } }
+                     finish_job(job, "stop", true, 500, "Text prefill failed");
+                     return;
+                 }
+@@ -3129,7 +3512,7 @@ private:
+                         job->cur_vis_gen = 0;
+                         eng_.reset_slot(c, 1);
+                         clear_slot_cache(c);
+-                        if (c == 0) { clear_slot0_checkpoint(); if (drafter_) { drafter_->reset(); drafter_in_sync_ = true; } }
++                        if (c == 0) { clear_slot0_checkpoint(); drop_park(); if (drafter_) { drafter_->reset(); drafter_in_sync_ = true; } }
+                         finish_job(job, "stop", true, 400, "Failed to decode/encode image");
+                         return;
+                     }
+@@ -3152,7 +3535,7 @@ private:
+                         job->cur_vis_gen = 0;
+                         eng_.reset_slot(c, 1);
+                         clear_slot_cache(c);
+-                        if (c == 0) { clear_slot0_checkpoint(); if (drafter_) { drafter_->reset(); drafter_in_sync_ = true; } }
++                        if (c == 0) { clear_slot0_checkpoint(); drop_park(); if (drafter_) { drafter_->reset(); drafter_in_sync_ = true; } }
+                         finish_job(job, "stop", true, 400, "Multimodal prompt exceeds context window",
+                                    context_overflow_error_json(request_max_ctx(), job->sched_prompt_tokens));
+                         return;
+@@ -3176,7 +3559,7 @@ private:
+                     job->cur_vis_gen = 0;
+                     eng_.reset_slot(c, 1);
+                     clear_slot_cache(c);
+-                    if (c == 0) { clear_slot0_checkpoint(); if (drafter_) { drafter_->reset(); drafter_in_sync_ = true; } }
++                    if (c == 0) { clear_slot0_checkpoint(); drop_park(); if (drafter_) { drafter_->reset(); drafter_in_sync_ = true; } }
+                     finish_job(job, "stop", true, 500, "Vision embed prefill failed");
+                     return;
+                 }
+@@ -3195,7 +3578,7 @@ private:
+         }
+         eng_.reset_slot(c, 1);
+         clear_slot_cache(c);
+-        if (c == 0) { clear_slot0_checkpoint(); if (drafter_) { drafter_->reset(); drafter_in_sync_ = true; } }
++        if (c == 0) { clear_slot0_checkpoint(); drop_park(); if (drafter_) { drafter_->reset(); drafter_in_sync_ = true; } }
+         finish_job(job, "stop", true, 500, "No logits produced after multimodal prefill");
+     }
+ 
+@@ -3203,7 +3586,7 @@ private:
+     //   prologue = segments up to and including the last image, tail = text after it.
+     // Image segments are identified by content hash (+ their ViT token count), so a later
+     // request carrying byte-identical images and identical text replays this KV.
+-    void commit_multimodal_prefix(const std::shared_ptr<StreamJob> & job) {
++    void commit_multimodal_prefix(const std::shared_ptr<StreamJob> & job, const std::vector<float> & logits) {
+         const int c = job->slot;
+         clear_slot_cache(c);
+         size_t last_img = SIZE_MAX;
+@@ -3243,25 +3626,41 @@ private:
+         slot_cache_valid_[c] = true;
+         update_cache_span(c);
+         if (c == 0 && slot_cached_total(0) >= SLOT0_CKPT_MIN_TOKENS) {
+-            save_slot0_checkpoint();
++            save_slot0_checkpoint(logits);
+         }
+     }
+ 
+     void finish_multimodal_prefill(const std::shared_ptr<StreamJob> & job, const std::vector<float> & logits) {
+         const int c = job->slot;
+-        commit_multimodal_prefix(job);
++        commit_multimodal_prefix(job, logits);
+         const int32_t max_reachable = span_ctx_limit(c, eng_.num_slots() - c);
+         const int max_avail = std::max(1, max_reachable - eng_.slot_pos(c) - 8);
+         if (job->max_tokens > max_avail) job->max_tokens = max_avail;
++        begin_decoding(job, logits);
++    }
++
++    void begin_decoding(const std::shared_ptr<StreamJob> & job, const std::vector<float> & logits) {
+         job->sched_prompt_ms = std::chrono::duration<double, std::milli>(
+             std::chrono::steady_clock::now() - job->t_prefill_start).count();
+         job->t_decode_start = std::chrono::steady_clock::now();
+         job->state = JOB_DECODING;
+         job->live_state.store(JOB_DECODING, std::memory_order_relaxed);
++        if (ngram_on_) {
++            job->ng.index.reset(ngram_min_);
++            for (const int32_t t : job->prompt_toks) job->ng.index.push(t);
++        }
+         int32_t first_tok = sample_logits(logits, job->sp, job->rng);
+         (void)emit_token(job, first_tok, /*mark_prefill_ready=*/true);
+     }
+ 
++    int ngram_candidate(const std::shared_ptr<StreamJob> & job, int32_t * out, int & match) {
++        if (!ngram_on_ || drafter_->kind() != SpecDrafter::DFLASH2) {
++            match = 0;
++            return 0;
++        }
++        return job->ng.index.candidate(out, ngram_max_, match);
++    }
++
+     // Exact lossless DSpark MTP speculative round (solo slot 0 fast path — 0% regression).
+     void run_solo_mtp_round(const std::shared_ptr<StreamJob> & job) {
+         job->sched_mtp_used = true;
+@@ -3278,22 +3677,41 @@ private:
+         drafter_->note_tokens(&anchor, 1);
+ 
+         const int P = eng_.current_pos();
+-        (void)hipEventRecord(ev0_, eng_.stream());
+-        DSparkDraft d = drafter_->draft(anchor, P);
+-        (void)hipEventRecord(ev1_, eng_.stream());
+-        (void)hipStreamSynchronize(eng_.stream());
+-        float d_ms = 0.0f;
+-        (void)hipEventElapsedTime(&d_ms, ev0_, ev1_);
+-        job->mtp_sum_draft += d_ms;
+-
+         int32_t drafts[7] = {0};
+-        float conf_f[7] = {0.0f};
+-        (void)hipMemcpy(conf_f, d.conf, sizeof(float) * 7, hipMemcpyDeviceToHost);
+-        (void)hipMemcpy(drafts, d.tokens, sizeof(int32_t) * 7, hipMemcpyDeviceToHost);
+-
+-        int lead = 0;
+-        while (lead < 7 && conf_f[lead] > cfg_.spec_threshold) ++lead;
+-        const int m = std::max(2, std::min(8, lead + 1));
++        int32_t ng_toks[7] = {0};
++        int ng_match = 0;
++        const int ng_len = ngram_candidate(job, ng_toks, ng_match);
++        NgramState & ng = job->ng;
++        const bool ng_long_ok = ng.long_off == 0;
++        if (ng.long_off > 0) --ng.long_off;
++        const bool ng_long = ng_len >= 2 && ng_match >= ngram_long_ && ng_long_ok;
++        bool ng_used = ng_long;
++        int m = 0;
++        if (ng_long) {
++            m = ng_len + 1;
++            std::copy_n(ng_toks, ng_len, drafts);
++        } else {
++            (void)hipEventRecord(ev0_, eng_.stream());
++            DSparkDraft d = drafter_->draft(anchor, P);
++            (void)hipEventRecord(ev1_, eng_.stream());
++            (void)hipStreamSynchronize(eng_.stream());
++            float d_ms = 0.0f;
++            (void)hipEventElapsedTime(&d_ms, ev0_, ev1_);
++            job->mtp_sum_draft += d_ms;
++
++            float conf_f[7] = {0.0f};
++            (void)hipMemcpy(conf_f, d.conf, sizeof(float) * 7, hipMemcpyDeviceToHost);
++            (void)hipMemcpy(drafts, d.tokens, sizeof(int32_t) * 7, hipMemcpyDeviceToHost);
++
++            int lead = 0;
++            while (lead < 7 && conf_f[lead] > cfg_.spec_threshold) ++lead;
++            m = std::max(2, std::min(8, lead + 1));
++            if (ng_len > lead && drafts[0] == ng_toks[0]) {
++                ng_used = true;
++                m = ng_len + 1;
++                std::copy_n(ng_toks, ng_len, drafts);
++            }
++        }
+         int32_t round_tokens[8] = {0};
+         round_tokens[0] = anchor;
+         for (int r = 1; r < m; ++r) round_tokens[r] = drafts[r - 1];
+@@ -3417,6 +3835,12 @@ private:
+                 }
+             }
+         }
++        if (!ng_long || 2 * acc >= ng_len) {
++            ng.long_streak = 0;
++        } else if (++ng.long_streak >= 4) {
++            ng.long_streak = 0;
++            ng.long_off = 32;
++        }
+         job->mtp_sum_verify += v_ms;
+ 
+         int emit_acc = acc;
+@@ -3446,6 +3870,11 @@ private:
+ 
+         ++job->mtp_rounds;
+         job->mtp_accepted += emit_acc;
++        if (ng_used) {
++            ++job->ng.rounds;
++            job->ng.drafted += m - 1;
++            job->ng.accepted += emit_acc;
++        }
+ 
+         for (int r = 0; r < emit_acc; ++r) {
+             drafter_->note_tokens(&drafts[r], 1);
+@@ -4239,6 +4668,8 @@ private:
+             std::lock_guard<std::mutex> qlk(job->q_mu);
+             gr.prompt_tokens     = job->final_prompt_tokens;
+             gr.cache_hit_tokens  = job->final_cache_hit_tokens;
++            gr.park_state        = job->final_park_state;
++            gr.park_tokens       = job->final_park_tokens;
+             gr.slot              = job->final_slot;
+             gr.slot_span         = job->final_slot_span;
+             gr.prompt_ms         = job->final_prompt_ms;
+@@ -4248,6 +4679,9 @@ private:
+             gr.mtp_avg_accepted  = job->final_mtp_avg_accepted;
+             gr.mtp_draft_ms      = job->final_mtp_draft_ms;
+             gr.mtp_verify_ms     = job->final_mtp_verify_ms;
++            gr.ngram_rounds      = job->final_ng_rounds;
++            gr.ngram_drafted     = job->final_ng_drafted;
++            gr.ngram_accepted    = job->final_ng_accepted;
+             if (!stopped_by_http) {
+                 gr.finish_reason = job->finish_reason;
+             }
+@@ -4263,13 +4697,22 @@ private:
+         } else {
+             std::snprintf(slot_tag, sizeof(slot_tag), "s%d", gr.slot);
+         }
+-        char log_buf[384];
++        char ng_tag[48] = "";
++        if (gr.ngram_rounds > 0) {
++            std::snprintf(ng_tag, sizeof(ng_tag), ", ngram %d/%d", gr.ngram_accepted, gr.ngram_drafted);
++        }
++        char park_tag[48] = "";
++        if (gr.park_state != 0) {
++            std::snprintf(park_tag, sizeof(park_tag), ", park %s %d", park_state_name(gr.park_state), gr.park_tokens);
++        }
++        char log_buf[512];
+         std::snprintf(log_buf, sizeof(log_buf),
+-                      "%s %s [%s] | prompt=%d (cached=%d, %.0f ms) | gen=%d in %.0f ms (%.1f tok/s%s%s)",
++                      "%s %s [%s] | prompt=%d (cached=%d, %.0f ms%s) | gen=%d in %.0f ms (%.1f tok/s%s%s%s)",
+                       is_chat ? "chat" : "cmpl", stream ? "stream" : "sync", slot_tag,
+-                      gr.prompt_tokens, gr.cache_hit_tokens, gr.prompt_ms,
++                      gr.prompt_tokens, gr.cache_hit_tokens, gr.prompt_ms, park_tag,
+                       gr.completion_tokens, gr.predicted_ms, tps,
+                       gr.mtp_used ? ", MTP" : "",
++                      ng_tag,
+                       gr.tool_calls.empty() ? "" : ", tools");
+         std::printf("[serve] %s\n", log_buf);
+         std::fflush(stdout);
+@@ -4382,6 +4825,7 @@ private:
+     static constexpr int SLOT0_CKPT_MIN_TOKENS = 512;
+     std::vector<SlotCacheSeg> slot0_ckpt_mm_prologue_;
+     std::vector<int32_t> slot0_ckpt_toks_;
++    std::vector<float> slot0_ckpt_logits_;
+     InklingEngine::Slot0Checkpoint slot0_ckpt_eng_;
+     SpecDrafter::Checkpoint slot0_ckpt_drafter_;
+     bool slot0_ckpt_valid_ = false;
+@@ -4391,6 +4835,11 @@ private:
+     uint64_t sched_lru_seq_ = 0;
+     uint64_t vis_encode_gen_ = 0;
+     bool drafter_in_sync_ = false;
++    bool park_on_ = false;
++    int32_t park_cap_ = 0;
++    int64_t park_min_ = 0;
++    std::vector<Slot0Snap> park_snaps_;
++    uint64_t park_clock_ = 0;
+     std::vector<float> batch_logits_;
+     hipEvent_t ev0_ = nullptr, ev1_ = nullptr, ev2_ = nullptr;
+ 
+@@ -4409,6 +4858,10 @@ private:
+     std::deque<LogEntry> logs_;
+     uint64_t total_requests_ = 0;
+     uint64_t total_prompt_tokens_ = 0;
++    bool ngram_on_ = true;
++    int ngram_min_ = 3;
++    int ngram_max_ = 7;
++    int ngram_long_ = 8;
+     uint64_t total_completion_tokens_ = 0;
+ };
+ 
+diff --git a/src/server.hpp b/src/server.hpp
+index 8c6b66f..803b579 100644
+--- a/src/server.hpp
++++ b/src/server.hpp
+@@ -26,6 +26,7 @@ struct ServerConfig {
+     float       default_min_p = 0.0f;
+     int         default_top_k = 0;
+     std::string output_dir = "outputs";
++    std::string api_key;
+ };
+ 
+ // Runs a blocking, multi-threaded OpenAI-compatible HTTP/1.1 + SSE server
+diff --git a/tests/cache_test.py b/tests/cache_test.py
+new file mode 100644
+index 0000000..703127b
+--- /dev/null
++++ b/tests/cache_test.py
+@@ -0,0 +1,131 @@
++#!/usr/bin/env python3
++import json
++import os
++import random
++import sys
++import time
++import urllib.error
++import urllib.request
++
++BASE = sys.argv[1].rstrip("/")
++MODEL = sys.argv[2]
++KEY = os.environ.get("NIB_API_KEY", "")
++FAST_TTFT = 2.0
++SPARSE_SWITCH_TOKENS = 65536
++CACHE_SLACK = 64
++WORDS = 35000
++SYLLABLES = ["ka", "lo", "mi", "ren", "tu", "sa", "vel", "dor", "qui", "nas", "bel", "or", "zen", "fa", "gim", "ter"]
++failures = 0
++
++
++def check(name, ok, detail=""):
++    global failures
++    if not ok:
++        failures += 1
++    print(f"{'PASS' if ok else 'FAIL'}: {name}" + (f" - {detail}" if detail else ""), flush=True)
++
++
++def synthetic_text():
++    rng = random.Random(20261130)
++    words = []
++    for i in range(WORDS):
++        word = "".join(rng.choice(SYLLABLES) for _ in range(rng.randint(2, 4)))
++        words.append(word + ("\n" if i % 12 == 11 else " "))
++    return "".join(words)
++
++
++def chat(messages):
++    body = {
++        "model": MODEL,
++        "messages": messages,
++        "max_tokens": 48,
++        "temperature": 0,
++        "seed": 1234,
++        "stream": True,
++    }
++    req = urllib.request.Request(
++        BASE + "/v1/chat/completions",
++        data=json.dumps(body).encode("utf-8"),
++        method="POST",
++        headers={"Content-Type": "application/json", "Authorization": "Bearer " + KEY},
++    )
++    started = time.time()
++    ttft = None
++    content = ""
++    reasoning = ""
++    usage = {}
++    with urllib.request.urlopen(req, timeout=900) as resp:
++        for raw in resp:
++            line = raw.decode("utf-8", "replace").strip()
++            if not line.startswith("data:"):
++                continue
++            payload = line[len("data:"):].strip()
++            if payload == "[DONE]":
++                break
++            event = json.loads(payload)
++            if event.get("usage"):
++                usage = event["usage"]
++            for choice in event.get("choices", []):
++                delta = choice.get("delta", {})
++                piece_c = delta.get("content") or ""
++                piece_r = delta.get("reasoning_content") or ""
++                if (piece_c or piece_r) and ttft is None:
++                    ttft = time.time() - started
++                content += piece_c
++                reasoning += piece_r
++    return {
++        "ttft": ttft if ttft is not None else time.time() - started,
++        "prompt": int(usage.get("prompt_tokens", 0)),
++        "cached": int(usage.get("prompt_tokens_details", {}).get("cached_tokens", 0)),
++        "content": content,
++        "reasoning": reasoning,
++    }
++
++
++def fmt(r):
++    return f"ttft={r['ttft']:.2f}s cached={r['cached']} prompt={r['prompt']}"
++
++
++def run():
++    if not KEY:
++        check("NIB_API_KEY set", False, "export NIB_API_KEY before running")
++        return
++
++    question = "In one sentence, what is the reference text about?"
++    user = {"role": "user", "content": synthetic_text() + "\n\n" + question}
++
++    cold = chat([user])
++    check("cold read is above the sparse-attention switch and returns text",
++          cold["prompt"] >= SPARSE_SWITCH_TOKENS and cold["content"].strip() != "", fmt(cold))
++    base_tokens = cold["prompt"]
++
++    retry = chat([user])
++    check("identical retry is fast, cached, and token-identical",
++          retry["ttft"] < FAST_TTFT and retry["cached"] >= base_tokens - CACHE_SLACK
++          and retry["content"] == cold["content"] and retry["reasoning"] == cold["reasoning"],
++          fmt(retry))
++
++    follow_q = {"role": "user", "content": "Name one word that appears in the text."}
++    whole = {"role": "assistant", "content": cold["content"], "reasoning_content": cold["reasoning"]}
++    reply_whole = chat([user, whole, follow_q])
++    check("follow-up with reply sent back is fast and cached",
++          reply_whole["ttft"] < FAST_TTFT and reply_whole["cached"] >= base_tokens - CACHE_SLACK,
++          fmt(reply_whole))
++
++    reset = chat([user])
++    print(f"INFO: second cold read before reasoning-dropped follow-up: {fmt(reset)}", flush=True)
++
++    dropped = {"role": "assistant", "content": cold["content"]}
++    reasoning_dropped = chat([user, dropped, follow_q])
++    check("follow-up with reasoning_content dropped is fast and cached",
++          reasoning_dropped["ttft"] < FAST_TTFT and reasoning_dropped["cached"] >= base_tokens - CACHE_SLACK,
++          fmt(reasoning_dropped))
++
++
++try:
++    run()
++except Exception as exc:
++    check("test harness completed", False, f"{type(exc).__name__}: {exc}")
++
++print(f"RESULT: {'FAIL' if failures else 'PASS'} ({failures} failed)", flush=True)
++sys.exit(1 if failures else 0)
+diff --git a/tests/ngram_test.py b/tests/ngram_test.py
+new file mode 100644
+index 0000000..94dc5fc
+--- /dev/null
++++ b/tests/ngram_test.py
+@@ -0,0 +1,111 @@
++#!/usr/bin/env python3
++import json
++import os
++import random
++import sys
++import time
++import urllib.error
++import urllib.request
++
++BASE = sys.argv[1].rstrip("/")
++MODEL = sys.argv[2]
++KEY = os.environ.get("NIB_API_KEY", "")
++failures = 0
++
++
++def check(name, ok, detail=""):
++    global failures
++    if not ok:
++        failures += 1
++    suffix = f" - {detail}" if detail else ""
++    print(f"{'PASS' if ok else 'FAIL'}: {name}{suffix}", flush=True)
++
++
++def post_chat(body, timeout=900):
++    data = json.dumps(body).encode()
++    req = urllib.request.Request(BASE + "/v1/chat/completions", data=data, method="POST")
++    req.add_header("Content-Type", "application/json")
++    req.add_header("Authorization", "Bearer " + KEY)
++    with urllib.request.urlopen(req, timeout=timeout) as r:
++        return json.loads(r.read().decode("utf-8", "replace"))
++
++
++def chat_body(prompt, max_tokens, temperature):
++    return {
++        "model": MODEL,
++        "messages": [{"role": "user", "content": prompt}],
++        "max_tokens": max_tokens,
++        "temperature": temperature,
++        "stream": False,
++    }
++
++
++def synthetic_code_file(target_chars):
++    rng = random.Random(20261201)
++    parts = ["import math\n\n"]
++    i = 0
++    while sum(len(p) for p in parts) < target_chars:
++        i += 1
++        name = f"compute_{rng.choice(['delta', 'gamma', 'sigma', 'omega'])}_{i:03d}"
++        a, b, c = rng.randint(2, 97), rng.randint(2, 97), rng.randint(2, 97)
++        parts.append(
++            f"def {name}(values, scale={a / 10:.1f}):\n"
++            f"    total = 0.0\n"
++            f"    for idx, v in enumerate(values):\n"
++            f"        if idx % {b} == 0:\n"
++            f"            total += math.sqrt(abs(v) + {c}) * scale\n"
++            f"        else:\n"
++            f"            total -= v / ({a} + idx)\n"
++            f"    return round(total, {i % 6})\n\n"
++        )
++    return "".join(parts)
++
++
++def run_copy_task():
++    code = synthetic_code_file(10000)
++    prompt = (
++        "Here is a Python file:\n\n```python\n" + code + "```\n\n"
++        "Reproduce this file exactly, character for character, inside one code block. "
++        "Output nothing else."
++    )
++    t0 = time.time()
++    resp = post_chat(chat_body(prompt, 6000, 0))
++    elapsed = time.time() - t0
++    text = resp["choices"][0]["message"].get("content") or ""
++    tokens = resp.get("usage", {}).get("completion_tokens", 0)
++    tps = tokens / elapsed if elapsed > 0 else 0.0
++    reproduced = code.strip() in text
++    check("copy task reproduces the file", reproduced,
++          f"completion_tokens={tokens} tok/s={tps:.1f} wall={elapsed:.1f}s")
++    return reproduced
++
++
++def run_determinism():
++    prompt = "Write a short poem about rivers in exactly four lines."
++    a = post_chat(chat_body(prompt, 200, 0))["choices"][0]["message"].get("content")
++    b = post_chat(chat_body(prompt, 200, 0))["choices"][0]["message"].get("content")
++    check("greedy determinism: identical text on repeat", a == b and bool(a),
++          f"len={len(a or '')}")
++
++
++def run_sampled():
++    resp = post_chat(chat_body("Name three colours.", 120, 1.0))
++    choice = resp["choices"][0]
++    content = choice["message"].get("content") or ""
++    tokens = resp.get("usage", {}).get("completion_tokens", 0)
++    check("sampled temperature=1 request completes",
++          choice.get("finish_reason") in ("stop", "length") and tokens > 0 and bool(content.strip()),
++          f"finish={choice.get('finish_reason')} completion_tokens={tokens}")
++
++
++def main():
++    for step in (run_copy_task, run_determinism, run_sampled):
++        try:
++            step()
++        except (urllib.error.URLError, OSError, KeyError, IndexError, ValueError) as e:
++            check(step.__name__, False, f"error: {e}")
++    return 1 if failures else 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/tests/park_test.py b/tests/park_test.py
+new file mode 100644
+index 0000000..1410c4b
+--- /dev/null
++++ b/tests/park_test.py
+@@ -0,0 +1,185 @@
++import http.client
++import json
++import os
++import random
++import string
++import sys
++import time
++import urllib.parse
++
++
++def synth(seed, n_chars):
++    rng = random.Random(seed)
++    vocab = ["".join(rng.choice(string.ascii_lowercase) for _ in range(rng.randint(2, 9))) for _ in range(400)]
++    parts = []
++    total = 0
++    while total < n_chars:
++        word = rng.choice(vocab)
++        parts.append(word)
++        total += len(word) + 1
++    return " ".join(parts)
++
++
++def post_chat(base, body, key):
++    url = urllib.parse.urlsplit(base)
++    conn_cls = http.client.HTTPSConnection if url.scheme == "https" else http.client.HTTPConnection
++    conn = conn_cls(url.hostname, url.port, timeout=900)
++    headers = {"Content-Type": "application/json"}
++    if key:
++        headers["Authorization"] = "Bearer " + key
++    t0 = time.monotonic()
++    conn.request("POST", "/v1/chat/completions", body=json.dumps(body).encode(), headers=headers)
++    resp = conn.getresponse()
++    if resp.status != 200:
++        raise RuntimeError("HTTP %d: %r" % (resp.status, resp.read()[:300]))
++    ttft = None
++    deltas = []
++    usage = None
++    while True:
++        raw = resp.readline()
++        if not raw:
++            break
++        line = raw.decode("utf-8", "replace").strip()
++        if not line.startswith("data:"):
++            continue
++        data = line[5:].strip()
++        if data == "[DONE]":
++            break
++        obj = json.loads(data)
++        choices = obj.get("choices") or [{}]
++        delta = choices[0].get("delta") or {}
++        if ttft is None and any(delta.values()):
++            ttft = time.monotonic() - t0
++        if delta:
++            deltas.append(delta)
++        if obj.get("usage"):
++            usage = obj["usage"]
++    conn.close()
++    content = "".join((d.get("content") or "") for d in deltas)
++    reasoning = "".join((d.get("reasoning_content") or d.get("reasoning") or "") for d in deltas)
++    return {
++        "wire": json.dumps(deltas, sort_keys=True),
++        "text": content or reasoning or "ok",
++        "ttft": ttft if ttft is not None else float("inf"),
++        "prompt_tokens": int(usage["prompt_tokens"]) if usage else 0,
++        "cached": int(usage["prompt_tokens_details"]["cached_tokens"]) if usage else 0,
++    }
++
++
++def post_reset(base, key):
++    url = urllib.parse.urlsplit(base)
++    conn_cls = http.client.HTTPSConnection if url.scheme == "https" else http.client.HTTPConnection
++    conn = conn_cls(url.hostname, url.port, timeout=300)
++    headers = {}
++    if key:
++        headers["Authorization"] = "Bearer " + key
++    conn.request("POST", "/reset", body=b"", headers=headers)
++    resp = conn.getresponse()
++    resp.read()
++    conn.close()
++    if resp.status != 200:
++        raise RuntimeError("reset HTTP %d" % resp.status)
++
++
++def report(ok, name, detail):
++    print("%s %s: %s" % ("PASS" if ok else "FAIL", name, detail), flush=True)
++    return ok
++
++
++def main(argv):
++    if len(argv) != 3:
++        print("usage: park_test.py <base_url> <model_name>", file=sys.stderr)
++        return 2
++    base = argv[1].rstrip("/")
++    model = argv[2]
++    key = os.environ.get("NIB_API_KEY", "")
++
++    def request(messages):
++        return {
++            "model": model,
++            "messages": messages,
++            "temperature": 0,
++            "max_tokens": 64,
++            "stream": True,
++            "stream_options": {"include_usage": True},
++        }
++
++    doc_a = "Passage A. " + synth(101, 56000)
++    doc_b = "Passage B. " + synth(202, 34000)
++    ask_a = "Name the topic of passage A in one sentence."
++    ask_b = "Name the topic of passage B in one sentence."
++    more_a = "Now list three distinct words from passage A."
++    more_b = "Now list three distinct words from passage B."
++
++    msgs_a1 = [{"role": "user", "content": doc_a + "\n\n" + ask_a}]
++    msgs_b1 = [{"role": "user", "content": doc_b + "\n\n" + ask_b}]
++
++    ok = True
++    try:
++        a1 = post_chat(base, request(msgs_a1), key)
++        b1 = post_chat(base, request(msgs_b1), key)
++        msgs_a2 = msgs_a1 + [{"role": "assistant", "content": a1["text"]}, {"role": "user", "content": more_a}]
++        msgs_b2 = msgs_b1 + [{"role": "assistant", "content": b1["text"]}, {"role": "user", "content": more_b}]
++        a2 = post_chat(base, request(msgs_a2), key)
++        b2 = post_chat(base, request(msgs_b2), key)
++
++        ok &= report(a2["cached"] >= 0.95 * a1["prompt_tokens"] and a1["prompt_tokens"] > 0,
++                     "A2 cached tokens", "cached=%d prompt_A1=%d (need >= 95%%)" % (a2["cached"], a1["prompt_tokens"]))
++        ok &= report(b2["cached"] >= 0.95 * b1["prompt_tokens"] and b1["prompt_tokens"] > 0,
++                     "B2 cached tokens", "cached=%d prompt_B1=%d (need >= 95%%)" % (b2["cached"], b1["prompt_tokens"]))
++        ok &= report(a2["ttft"] < 3.0, "A2 time to first token", "%.2f s (need < 3 s)" % a2["ttft"])
++        ok &= report(b2["ttft"] < 3.0, "B2 time to first token", "%.2f s (need < 3 s)" % b2["ttft"])
++
++        post_reset(base, key)
++        a2c = post_chat(base, request(msgs_a2), key)
++        post_reset(base, key)
++        b2c = post_chat(base, request(msgs_b2), key)
++
++        ok &= report(a2["wire"] == a2c["wire"], "A2 reply equals cold reply",
++                     "warm=%r cold=%r" % (a2["text"][:60], a2c["text"][:60]))
++        ok &= report(b2["wire"] == b2c["wire"], "B2 reply equals cold reply",
++                     "warm=%r cold=%r" % (b2["text"][:60], b2c["text"][:60]))
++
++        doc_c = "Passage C. " + synth(303, 22400)
++        docs = {"A": (doc_a, ask_a, more_a), "B": (doc_b, ask_b, more_b), "C": (doc_c, "Name the topic of passage C in one sentence.", "Now list three distinct words from passage C.")}
++        post_reset(base, key)
++        round1 = {}
++        round1_msgs = {}
++        for name in "ABC":
++            doc, ask, _ = docs[name]
++            round1_msgs[name] = [{"role": "user", "content": doc + "\n\n" + ask}]
++            round1[name] = post_chat(base, request(round1_msgs[name]), key)
++        round2_msgs = {}
++        round2 = {}
++        for name in "ABC":
++            doc, ask, more = docs[name]
++            round2_msgs[name] = [
++                {"role": "user", "content": doc + "\n\n" + ask},
++                {"role": "assistant", "content": round1[name]["text"]},
++                {"role": "user", "content": more},
++            ]
++            round2[name] = post_chat(base, request(round2_msgs[name]), key)
++        for name in "ABC":
++            ok &= report(round2[name]["cached"] >= 0.95 * round1[name]["prompt_tokens"] and round1[name]["prompt_tokens"] > 0,
++                         "rotation %s2 cached tokens" % name,
++                         "cached=%d prompt_%s1=%d (need >= 95%%)" % (round2[name]["cached"], name, round1[name]["prompt_tokens"]))
++            ok &= report(round2[name]["ttft"] < 3.0, "rotation %s2 time to first token" % name,
++                         "%.2f s (need < 3 s)" % round2[name]["ttft"])
++        for name in "ABC":
++            post_reset(base, key)
++            post_chat(base, request(round1_msgs[name]), key)
++            ref = post_chat(base, request(round2_msgs[name]), key)
++            ok &= report(ref["cached"] >= 0.95 * round1[name]["prompt_tokens"] and round1[name]["prompt_tokens"] > 0,
++                         "rotation %s2 slot-0 reference cached tokens" % name,
++                         "cached=%d prompt_%s1=%d (need >= 95%%)" % (ref["cached"], name, round1[name]["prompt_tokens"]))
++            ok &= report(round2[name]["wire"] == ref["wire"], "rotation %s2 reply equals slot-0 reply" % name,
++                         "warm=%r slot0=%r" % (round2[name]["text"][:60], ref["text"][:60]))
++    except Exception as exc:
++        print("FAIL park_test: %s" % exc, flush=True)
++        return 1
++    print("RESULT %s" % ("PASS" if ok else "FAIL"), flush=True)
++    return 0 if ok else 1
++
++
++if __name__ == "__main__":
++    sys.exit(main(sys.argv))
+diff --git a/tests/server_test.py b/tests/server_test.py
+new file mode 100755
+index 0000000..a591c2c
+--- /dev/null
++++ b/tests/server_test.py
+@@ -0,0 +1,151 @@
++#!/usr/bin/env python3
++import json
++import os
++import sys
++import time
++import urllib.error
++import urllib.request
++
++BASE = sys.argv[1].rstrip("/")
++MODEL = sys.argv[2]
++KEY = os.environ.get("NIB_API_KEY", "")
++failures = 0
++
++
++def check(name, ok, detail=""):
++    global failures
++    if not ok:
++        failures += 1
++    suffix = f" - {detail}" if detail else ""
++    print(f"{'PASS' if ok else 'FAIL'}: {name}{suffix}", flush=True)
++
++
++def send(method, path, body=None, headers=None, timeout=600):
++    data = json.dumps(body).encode() if body is not None else None
++    req = urllib.request.Request(BASE + path, data=data, method=method, headers=headers or {})
++    if data is not None:
++        req.add_header("Content-Type", "application/json")
++    try:
++        with urllib.request.urlopen(req, timeout=timeout) as r:
++            return r.status, r.read().decode("utf-8", "replace")
++    except urllib.error.HTTPError as e:
++        return e.code, e.read().decode("utf-8", "replace")
++
++
++def auth(key):
++    return {"Authorization": "Bearer " + key}
++
++
++def api_key_header(key):
++    return {"x-api-key": key}
++
++
++def chat_body(prompt, max_tokens, stream=False):
++    return {
++        "model": MODEL,
++        "messages": [{"role": "user", "content": prompt}],
++        "max_tokens": max_tokens,
++        "temperature": 0,
++        "stream": stream,
++    }
++
++
++def slots(headers):
++    status, text = send("GET", "/slots", headers=headers)
++    return status, json.loads(text) if status == 200 else None
++
++
++def wait_idle(timeout=30.0):
++    deadline = time.time() + timeout
++    while True:
++        status, data = slots(auth(KEY))
++        if status == 200 and data and all(not s["is_processing"] for s in data):
++            return True
++        if time.time() > deadline:
++            return False
++        time.sleep(0.5)
++
++
++def run():
++    if not KEY:
++        check("NIB_API_KEY set", False, "export NIB_API_KEY before running")
++        return
++
++    status, _ = send("GET", "/health")
++    check("GET /health without key is 200", status == 200, f"status={status}")
++
++    for path in ("/v1/models", "/slots"):
++        status, body = send("GET", path)
++        check(f"GET {path} without key is 401", status == 401, f"status={status}")
++        if status == 401:
++            err = json.loads(body).get("error", {})
++            check(f"GET {path} 401 body is OpenAI error JSON", err.get("code") == "invalid_api_key", body[:200])
++
++    status, _ = send("GET", "/v1/models", headers={"Authorization": KEY})
++    check("GET /v1/models with bare key (no Bearer) is 401", status == 401, f"status={status}")
++
++    status, _ = send("GET", "/v1/models", headers=auth("wrong-" + KEY))
++    check("GET /v1/models with wrong key is 401", status == 401, f"status={status}")
++    status, _ = send("GET", "/slots", headers=auth("wrong-" + KEY))
++    check("GET /slots with wrong key is 401", status == 401, f"status={status}")
++
++    status, _ = send("GET", "/v1/models", headers=api_key_header(KEY))
++    check("GET /v1/models with x-api-key is 200", status == 200, f"status={status}")
++    status, _ = send("GET", "/v1/models", headers=api_key_header("wrong-" + KEY))
++    check("GET /v1/models with wrong x-api-key is 401", status == 401, f"status={status}")
++
++    status, _ = send("POST", "/v1/chat/completions", chat_body("Say OK.", 8), {"Content-Type": "application/json"})
++    check("POST /v1/chat/completions without key is 401", status == 401, f"status={status}")
++    status, _ = send("POST", "/v1/chat/completions", chat_body("Say OK.", 8), auth("wrong-" + KEY))
++    check("POST /v1/chat/completions with wrong key is 401", status == 401, f"status={status}")
++
++    status, text = send("GET", "/v1/models", headers=auth(KEY))
++    check("GET /v1/models with key is 200", status == 200, f"status={status}")
++
++    status, text = send("POST", "/v1/chat/completions", chat_body("Reply with the single word OK.", 256), auth(KEY))
++    content = ""
++    if status == 200:
++        content = json.loads(text)["choices"][0]["message"].get("content") or ""
++    check("short chat completion returns text", status == 200 and content.strip() != "", f"status={status}")
++
++    idle = wait_idle()
++    check("/slots is idle (all is_processing false) before streaming", idle)
++
++    status, data = slots(auth(KEY))
++    check("GET /slots with key is 200 list", status == 200 and isinstance(data, list) and len(data) >= 1,
++          f"status={status}")
++    if data is not None:
++        check("/slots entries have integer id and boolean is_processing",
++              all(isinstance(s.get("id"), int) and isinstance(s.get("is_processing"), bool) for s in data))
++
++    body = chat_body("Count from 1 to 300, one number per line.", 400, stream=True)
++    data_bytes = json.dumps(body).encode()
++    req = urllib.request.Request(BASE + "/v1/chat/completions", data=data_bytes, method="POST",
++                                 headers={"Content-Type": "application/json", **auth(KEY)})
++    seen_busy = False
++    events = 0
++    with urllib.request.urlopen(req, timeout=600) as r:
++        while events < 5:
++            line = r.readline().decode("utf-8", "replace")
++            if not line:
++                break
++            if line.startswith("data:") and "[DONE]" not in line:
++                events += 1
++        mid_status, mid = slots(auth(KEY))
++        seen_busy = mid_status == 200 and any(s["is_processing"] for s in mid)
++        while True:
++            line = r.readline().decode("utf-8", "replace")
++            if not line or "[DONE]" in line:
++                break
++    check("/slots reports is_processing true during streamed completion", seen_busy)
++
++    check("/slots returns to is_processing false after stream ends", wait_idle())
++
++
++try:
++    run()
++except Exception as exc:
++    check("test harness completed", False, f"{type(exc).__name__}: {exc}")
++
++print(f"RESULT: {'FAIL' if failures else 'PASS'} ({failures} failed)", flush=True)
++sys.exit(1 if failures else 0)
