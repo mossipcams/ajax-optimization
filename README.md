@@ -1,11 +1,32 @@
 # Ajax Optimization
 
-llama.cpp serving configuration, Vulkan kernel changes and benchmarks for running
-Qwen4-35B-A3B UD-IQ4_XS with embedded MTP on a single AMD RX 7900 XTX (RADV, Vulkan).
+Production now serves **Qwen4-35B-A3B unsloth UD-IQ4_XS-d2t-mtp1207** (official Qwen4 MTP update on the draft-vocab-trimmed UD-IQ4_XS) on llama.cpp Vulkan (image `sayso/llama.cpp:b13024-d2t-fuse-vulkan` = upstream build b13024 plus `patches/0021` and `patches/0022`), on a single AMD RX 7900 XTX. See the 2026-12-04 through 2026-12-08 entries in `docs/RESULTS.md`.
+
+The prod right before the Qwen4 switch was Qwen3.8-27B-pi on llama.cpp Vulkan (2 slots, unified 163840 context, q8_0 KV); that is the rollback target above. Before it, prod from 2026-12-02 until about 2026-12-03 was Inkling-2-Mini (pi-adapted) on the Nib engine (Chromadera/nib v0.4.1 plus
+`patches/0011`-`0016`) with a DFlash 2 drafter on ROCm, before Qwen3.8-27B-pi returned. Earlier stacks are kept as history and describe previous production, not the current one: Swift-1.5 Qwen3.8-27B Q4_K_M + MTP draft + ngram-mod on RADV.
 The repository also hosts [SaySo training and wake tooling](sayso-training/README.md).
 
-Serving-only goal and constraints: maximum decode tok/s inside a fixed layout — 2 slots sharing a unified 196608 context, q8_0 KV,
-all layers on GPU. No CPU or RAM offload, except the n-gram table and prompt cache in host RAM (approved exception); no host-side work added.
+Serving goal: maximum decode tok/s inside a fixed layout. Current layout: 2 slots sharing a unified 196608 context (`--kv-unified`), q8_0 KV, all layers on GPU. The GPU-only rule holds except explicit user-approved exceptions: the n-gram/Engram table (`per_layer_token_embd`) and the prompt cache stay in host RAM (the n-gram table via `--override-tensor per_layer_token_embd=CPU --lazy-mode on`). Qwen3.8-27B-pi ran 2 slots sharing 163840; Inkling-2-Mini on Nib and Swift-1.5 used 1 slot with the full 163840 context.
+
+## Current prod layout (Qwen4-35B-A3B)
+
+Since 2026-12-04 5:46 PM CT. Image `sayso/llama.cpp:b13024-d2t-fuse-vulkan` (upstream llama.cpp b13024 plus `patches/0021-qwen4exp-mtp-d2t.patch` and `patches/0022-vulkan-hc-post-sigmoid-scale-fusion.patch`); the b12977 `ggml-b12977-vulkan` image is history in the 2026-12-04 entry of `docs/RESULTS.md`. Weights: model dir UD-IQ4_XS-d2t-mtp1207, a draft-vocab-trimmed copy of Qwen4-35B-A3B unsloth UD-IQ4_XS with the official Qwen4 MTP weights grafted in — a 19.1 GiB GPU shard plus a 10.7 GiB n-gram/Engram table shard. VRAM 22977 MiB at load (2026-12-08).
+Host profile `/srv/llm/sayso/scripts/llm-host/profiles/qwen4-35b-a3b.yml`, activated by the symlink `/srv/llm/run/llama-compose.active`, then `gpu serve`:
+
+```bash
+ln -sfn /srv/llm/sayso/scripts/llm-host/profiles/qwen4-35b-a3b.yml /srv/llm/run/llama-compose.active
+gpu serve
+```
+
+Rollback to the previous Qwen3.8-27B-pi profile:
+
+```bash
+gpu stop
+ln -sfn /srv/llm/sayso/scripts/llm-host/profiles/qwen3.8-27b-pi.yml /srv/llm/run/llama-compose.active
+gpu serve
+```
+
+Key layout flags: `--override-tensor per_layer_token_embd=CPU`, `--lazy-mode on` (the n-gram table stays in host RAM, an explicit user-approved exception to the GPU-only rule), `--no-mmproj`, `-ngl 99`, `-fa on`, q8_0 KV (main and draft), `--ubatch-size 256`, `--ctx-size 196608 --parallel 2 --kv-unified`, `--ctx-checkpoints 8`, `--cache-ram 4096`, `--backend-sampling`. Speculative decoding, sampling defaults, and the `chat_template.pi.jinja` effort mapping are in the 2026-12-04 through 2026-12-07 entries in `docs/RESULTS.md`.
 
 ## Layout
 
@@ -13,9 +34,20 @@ all layers on GPU. No CPU or RAM offload, except the n-gram table and prompt cac
 |---|---|
 | `patches/0001-*.patch` | Vulkan changes on upstream llama.cpp `d280808f5`: scalar flash-attention (FA2) tuning and GQA **token packing**. Also carries a small unrelated `qwen35*.cpp` reshape change that the prod image was built with. |
 | `patches/0002-*.patch` | `test-backend-ops` cases for the Qwen decode/verify shapes (perf + correctness). |
+| `patches/0011-nib-v0.4.0-server-auth-slots.patch` | Nib: API key auth (`NIB_API_KEY`) and `GET /slots`. Full diff against Nib 67290a3. |
+| `patches/0012-nib-retry-and-last-turn-reuse.patch` | Nib: identical retry starts from the slot-0 restore point. Full diff against Nib 67290a3; cumulative, contains 0011. |
+| `patches/0013-nib-ngram-draft.patch` | Nib: prompt-lookup n-gram drafts, rejected, off in prod (`NIB_NGRAM=0`). Full diff against Nib 67290a3; cumulative, contains 0012. |
+| `patches/0014-nib-park-conversation.patch` | Nib: single parked conversation in VRAM on slot-0 eviction. Full diff against Nib 67290a3; cumulative, contains 0013. |
+| `patches/0015-nib-multi-park.patch` | Nib: up to `NIB_PARK_MAX` parked conversations in a shared VRAM pool (superseded by 0016). Full diff against Nib 67290a3; cumulative, contains 0014. |
+| `patches/0016-nib-faster-rounds.patch` | Nib: faster speculative rounds plus the opt-in `NIB_STAGE_PROF=1` stage timer (needs `--no-graph`); cumulative, contains 0015; prod. |
+| `patches/0021-qwen4exp-mtp-d2t.patch` | Qwen4-exp MTP d2t (draft-to-target remap) for the embedded MTP layer, on upstream b13024. Used by the prod image; required by model dir UD-IQ4_XS-d2t. |
+| `patches/0022-vulkan-hc-post-sigmoid-scale-fusion.patch` | Vulkan 3-op SIGMOID->SCALE->DSV4_HC_POST fusion, a port of upstream CUDA commit a8fd0643e. Used by the prod image. |
 | `tools/dump_h.cpp` | Dumps the target model's pre-norm hidden states per token (`h_nextn`). Groundwork for an MTP-head fine-tune; not used in serving. |
 | `compose/llama-compose.yml` | Production llama-server config (flags, image, sampling defaults). |
 | `bench/` | Bench and profiling scripts (see below). |
+| `bench/d2t_token_freq.py` | Counts token frequencies in Pi-session logs to pick the draft-vocabulary shortlist (UD-IQ4_XS-d2t). |
+| `bench/d2t_trim.py` | Rewrites a GGUF shard to trim the draft lm_head to the shortlist and add the d2t i32 tensor. |
+| `bench/gguf_merge_gate_up.py` | Merges MoE expert gate/up tensors into `ffn_gate_up_exps` (experiment, not adopted). |
 | `docs/RESULTS.md` | Measurements, what worked, what was rejected. |
 | `sayso-training/` | Imported SaySo training, generation, and wake tooling; shared runtime code comes from its pinned `vendor/SaySo` submodule. |
 
@@ -23,6 +55,24 @@ Initialize the shared SaySo checkout with
 `git submodule update --init sayso-training/vendor/SaySo`.
 The imported `sayso-training/scripts/llm-host/llama-compose.yml` overlaps
 `compose/llama-compose.yml`; these configurations have not been merged.
+
+## Reproduce the Nib build
+
+```bash
+git clone https://github.com/Chromadera/nib && cd nib
+git checkout 67290a3
+git apply ../ajax-optimization/patches/0016-nib-faster-rounds.patch
+```
+
+Build in the `sayso/nib-dev:7.2.1` ROCm container with `-DGPU_TARGET=gfx1100`. Patch 0016 is cumulative, so it alone
+brings in 0011-0015. Runtime env vars:
+
+- `NIB_PARK` — parked conversation cache; `0` disables it.
+- `NIB_PARK_MAX` — parked conversations held at once (prod `2`; default 4, max 16).
+- `NIB_PARK_MIN_TOKENS` — conversations under this many tokens are not parked (default `4096`).
+- `NIB_PARK_MIB` — cap on the park pool in MiB, applied on top of free VRAM minus 768 MiB.
+- `NIB_NGRAM` — prompt-lookup n-gram drafts (prod `0`).
+- `NIB_STAGE_PROF` — per-stage round timer, printed to the log; opt-in, needs `--no-graph` (prod unset).
 
 ## Repository checks
 

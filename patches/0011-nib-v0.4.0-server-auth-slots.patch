@@ -1,0 +1,250 @@
+diff --git a/src/main.cpp b/src/main.cpp
+index cdcda4a..afe5e39 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -1849,6 +1849,7 @@ int main(int argc, char ** argv) {
+         scfg.default_top_p = serve_default_top_p;
+         scfg.default_min_p = serve_default_min_p;
+         scfg.default_top_k = serve_default_top_k;
++        if (const char * env_api_key = std::getenv("NIB_API_KEY")) scfg.api_key = env_api_key;
+ 
+         return run_http_server(eng, bpe, drafter_ptr, vision_ptr, scfg);
+     }
+diff --git a/src/server.cpp b/src/server.cpp
+index ff7d32d..1477b42 100644
+--- a/src/server.cpp
++++ b/src/server.cpp
+@@ -529,6 +529,17 @@ static void send_http_response(int fd, int status, const char * status_text,
+     if (!body.empty()) (void)send_all(fd, body);
+ }
+ 
++static bool constant_time_equal(const std::string & a, const std::string & b) {
++    unsigned char diff = (a.size() == b.size()) ? 0 : 1;
++    const size_t n = std::max(a.size(), b.size());
++    for (size_t i = 0; i < n; ++i) {
++        const unsigned char x = (i < a.size()) ? (unsigned char)a[i] : 0;
++        const unsigned char y = (i < b.size()) ? (unsigned char)b[i] : 0;
++        diff |= (unsigned char)(x ^ y);
++    }
++    return diff == 0;
++}
++
+ static bool send_sse_headers(int fd) {
+     const std::string hdr =
+         "HTTP/1.1 200 OK\r\n"
+@@ -1593,6 +1604,21 @@ public:
+             ::close(fd);
+             return;
+         }
++        if (!cfg_.api_key.empty() && !(req.method == "GET" && req.path == "/health")) {
++            const std::string bearer = "Bearer ";
++            auto it_auth = req.headers.find("authorization");
++            auto it_key = req.headers.find("x-api-key");
++            const bool authorized =
++                (it_auth != req.headers.end() && it_auth->second.rfind(bearer, 0) == 0 &&
++                 constant_time_equal(it_auth->second.substr(bearer.size()), cfg_.api_key)) ||
++                (it_key != req.headers.end() && constant_time_equal(it_key->second, cfg_.api_key));
++            if (!authorized) {
++                send_http_response(fd, 401, "Unauthorized", "application/json",
++                    "{\"error\":{\"message\":\"Incorrect API key provided.\",\"type\":\"invalid_request_error\",\"param\":null,\"code\":\"invalid_api_key\"}}");
++                ::close(fd);
++                return;
++            }
++        }
+         if (req.method == "GET" &&
+             (req.path == "/" || req.path == "/index.html" ||
+              req.path == "/ui" || req.path.rfind("/ui/", 0) == 0)) {
+@@ -1735,6 +1761,24 @@ public:
+             ::close(fd);
+             return;
+         }
++        if (req.method == "GET" && req.path == "/slots") {
++            std::ostringstream oss;
++            oss << "[";
++            {
++                std::lock_guard<std::mutex> slk(sched_mu_);
++                for (int c = 0; c < eng_.num_slots(); ++c) {
++                    if (c > 0) oss << ",";
++                    oss << "{\"id\":" << c
++                        << ",\"is_processing\":" << (active_slots_pub_[c] != nullptr ? "true" : "false")
++                        << ",\"slot_span\":" << slot_span_pub_[c]
++                        << ",\"n_ctx\":" << eng_.slot_ctx() << "}";
++                }
++            }
++            oss << "]";
++            send_http_response(fd, 200, "OK", "application/json", oss.str());
++            ::close(fd);
++            return;
++        }
+         if (req.method == "GET" && req.path == "/v1/models") {
+             const NibDeviceInfo & dev_info = nib_device_info(0);
+             const int32_t req_ctx = request_max_ctx();
+diff --git a/src/server.hpp b/src/server.hpp
+index 8c6b66f..803b579 100644
+--- a/src/server.hpp
++++ b/src/server.hpp
+@@ -26,6 +26,7 @@ struct ServerConfig {
+     float       default_min_p = 0.0f;
+     int         default_top_k = 0;
+     std::string output_dir = "outputs";
++    std::string api_key;
+ };
+ 
+ // Runs a blocking, multi-threaded OpenAI-compatible HTTP/1.1 + SSE server
+diff --git a/tests/server_test.py b/tests/server_test.py
+new file mode 100755
+index 0000000..a591c2c
+--- /dev/null
++++ b/tests/server_test.py
+@@ -0,0 +1,151 @@
++#!/usr/bin/env python3
++import json
++import os
++import sys
++import time
++import urllib.error
++import urllib.request
++
++BASE = sys.argv[1].rstrip("/")
++MODEL = sys.argv[2]
++KEY = os.environ.get("NIB_API_KEY", "")
++failures = 0
++
++
++def check(name, ok, detail=""):
++    global failures
++    if not ok:
++        failures += 1
++    suffix = f" - {detail}" if detail else ""
++    print(f"{'PASS' if ok else 'FAIL'}: {name}{suffix}", flush=True)
++
++
++def send(method, path, body=None, headers=None, timeout=600):
++    data = json.dumps(body).encode() if body is not None else None
++    req = urllib.request.Request(BASE + path, data=data, method=method, headers=headers or {})
++    if data is not None:
++        req.add_header("Content-Type", "application/json")
++    try:
++        with urllib.request.urlopen(req, timeout=timeout) as r:
++            return r.status, r.read().decode("utf-8", "replace")
++    except urllib.error.HTTPError as e:
++        return e.code, e.read().decode("utf-8", "replace")
++
++
++def auth(key):
++    return {"Authorization": "Bearer " + key}
++
++
++def api_key_header(key):
++    return {"x-api-key": key}
++
++
++def chat_body(prompt, max_tokens, stream=False):
++    return {
++        "model": MODEL,
++        "messages": [{"role": "user", "content": prompt}],
++        "max_tokens": max_tokens,
++        "temperature": 0,
++        "stream": stream,
++    }
++
++
++def slots(headers):
++    status, text = send("GET", "/slots", headers=headers)
++    return status, json.loads(text) if status == 200 else None
++
++
++def wait_idle(timeout=30.0):
++    deadline = time.time() + timeout
++    while True:
++        status, data = slots(auth(KEY))
++        if status == 200 and data and all(not s["is_processing"] for s in data):
++            return True
++        if time.time() > deadline:
++            return False
++        time.sleep(0.5)
++
++
++def run():
++    if not KEY:
++        check("NIB_API_KEY set", False, "export NIB_API_KEY before running")
++        return
++
++    status, _ = send("GET", "/health")
++    check("GET /health without key is 200", status == 200, f"status={status}")
++
++    for path in ("/v1/models", "/slots"):
++        status, body = send("GET", path)
++        check(f"GET {path} without key is 401", status == 401, f"status={status}")
++        if status == 401:
++            err = json.loads(body).get("error", {})
++            check(f"GET {path} 401 body is OpenAI error JSON", err.get("code") == "invalid_api_key", body[:200])
++
++    status, _ = send("GET", "/v1/models", headers={"Authorization": KEY})
++    check("GET /v1/models with bare key (no Bearer) is 401", status == 401, f"status={status}")
++
++    status, _ = send("GET", "/v1/models", headers=auth("wrong-" + KEY))
++    check("GET /v1/models with wrong key is 401", status == 401, f"status={status}")
++    status, _ = send("GET", "/slots", headers=auth("wrong-" + KEY))
++    check("GET /slots with wrong key is 401", status == 401, f"status={status}")
++
++    status, _ = send("GET", "/v1/models", headers=api_key_header(KEY))
++    check("GET /v1/models with x-api-key is 200", status == 200, f"status={status}")
++    status, _ = send("GET", "/v1/models", headers=api_key_header("wrong-" + KEY))
++    check("GET /v1/models with wrong x-api-key is 401", status == 401, f"status={status}")
++
++    status, _ = send("POST", "/v1/chat/completions", chat_body("Say OK.", 8), {"Content-Type": "application/json"})
++    check("POST /v1/chat/completions without key is 401", status == 401, f"status={status}")
++    status, _ = send("POST", "/v1/chat/completions", chat_body("Say OK.", 8), auth("wrong-" + KEY))
++    check("POST /v1/chat/completions with wrong key is 401", status == 401, f"status={status}")
++
++    status, text = send("GET", "/v1/models", headers=auth(KEY))
++    check("GET /v1/models with key is 200", status == 200, f"status={status}")
++
++    status, text = send("POST", "/v1/chat/completions", chat_body("Reply with the single word OK.", 256), auth(KEY))
++    content = ""
++    if status == 200:
++        content = json.loads(text)["choices"][0]["message"].get("content") or ""
++    check("short chat completion returns text", status == 200 and content.strip() != "", f"status={status}")
++
++    idle = wait_idle()
++    check("/slots is idle (all is_processing false) before streaming", idle)
++
++    status, data = slots(auth(KEY))
++    check("GET /slots with key is 200 list", status == 200 and isinstance(data, list) and len(data) >= 1,
++          f"status={status}")
++    if data is not None:
++        check("/slots entries have integer id and boolean is_processing",
++              all(isinstance(s.get("id"), int) and isinstance(s.get("is_processing"), bool) for s in data))
++
++    body = chat_body("Count from 1 to 300, one number per line.", 400, stream=True)
++    data_bytes = json.dumps(body).encode()
++    req = urllib.request.Request(BASE + "/v1/chat/completions", data=data_bytes, method="POST",
++                                 headers={"Content-Type": "application/json", **auth(KEY)})
++    seen_busy = False
++    events = 0
++    with urllib.request.urlopen(req, timeout=600) as r:
++        while events < 5:
++            line = r.readline().decode("utf-8", "replace")
++            if not line:
++                break
++            if line.startswith("data:") and "[DONE]" not in line:
++                events += 1
++        mid_status, mid = slots(auth(KEY))
++        seen_busy = mid_status == 200 and any(s["is_processing"] for s in mid)
++        while True:
++            line = r.readline().decode("utf-8", "replace")
++            if not line or "[DONE]" in line:
++                break
++    check("/slots reports is_processing true during streamed completion", seen_busy)
++
++    check("/slots returns to is_processing false after stream ends", wait_idle())
++
++
++try:
++    run()
++except Exception as exc:
++    check("test harness completed", False, f"{type(exc).__name__}: {exc}")
++
++print(f"RESULT: {'FAIL' if failures else 'PASS'} ({failures} failed)", flush=True)
++sys.exit(1 if failures else 0)

@@ -1,6 +1,7 @@
 # Results
 
-All numbers: RX 7900 XTX. Prod (since 2026-11-12) is Swift-1.5 Qwen3.8-27B Q4_K_M, MTP n=3 + ngram-mod, 1 slot x 163840, q8_0 KV.
+All numbers: RX 7900 XTX. Prod (since 2026-12-04) is Qwen4-35B-A3B unsloth UD-IQ4_XS-d2t-mtp1207 (official Qwen4 MTP update) on llama.cpp Vulkan, 2 slots sharing 196608 unified KV (q8_0), n-gram/Engram table in host RAM. The prod right before the switch was Qwen3.8-27B-pi on llama.cpp Vulkan (2 slots, unified 163840 context, q8_0 KV); prod 2026-12-02 to about 2026-12-03 was Inkling-2-Mini pi-adapted on the Nib engine (v0.4.1 + patches 0011-0016), DFlash 2 drafter, 1 slot x 163840, q8_0 KV, sparse global attention 224 pages, ubatch 1024, before Qwen3.8-27B-pi returned.
+Entries dated 2026-11-12 and earlier are the llama.cpp stack: prod was Swift-1.5 Qwen3.8-27B Q4_K_M, MTP n=3 + ngram-mod, 1 slot x 163840, q8_0 KV.
 Rows from 2026-10-20 to 2026-11-11 used 2 slots x 81920. Rows dated 2026-09-30 and earlier were measured on the older UD-Q4_K_M, 4-slot, 128k unified layout.
 "SOLO" = one stream at ~30k depth, "PAIR" = two concurrent streams at ~30k each (combined tok/s).
 Since 2026-11, SOLO edit/review come from `hfbench.py` with Pi sampling (T1.0, top_p 0.95, top_k 20, repeat 1.05, freq 0.3) at ~24k depth.
@@ -39,6 +40,88 @@ llm VM, RX 7900 XTX. v19 350M final checkpoint, batch 4 x 1024 random tokens, bf
 - The llm VM trainer venv now runs the 10.2 stack (smoke passed). Rollback is the 7.2 backup above.
 
 ## Deployed
+
+### Official Qwen4 MTP update (2026-12-08)
+Live in prod since 2026-12-08 2:40 PM CT. Qwen published updated MTP weights; unsloth/Qwen4-35B-A3B-GGUF replaced only the blk.40 MTP tensors in shard 1 on 2026-12-07 (discussion 66; their B200 bench: draft acceptance 0.87/0.49/0.16 -> 0.85/0.68/0.54, mean accepted length 2.51 -> 3.07).
+Shard 1 was patched in place with upstream MTP/graft_mtp.py (downloads only the 0.59 GB MTP range, sha256-checked, new sha256 9ac1d6d2), then re-trimmed with `bench/d2t_trim.py` (same K=32768 + 276 specials) into UD-IQ4_XS-d2t-mtp1207; shard 2 hardlinked.
+Same image `sayso/llama.cpp:b13024-d2t-fuse-vulkan`, same flags, `--spec-draft-n-max 2`.
+Gate: greedy temp-0 with drafting off is byte-identical old vs new 3/3 (main weights unchanged); with drafting on, outputs diverge at near-ties even for the old model versus drafting off, so a drafting-on identity check is not a valid gate on Vulkan.
+A/B, idle host, 2 alternating rounds, mean of the two round medians, review/gen/edit tok/s: old MTP 168.2/164.9/191.9; new n-max 2 184.9/170.2/213.0 (+10%/+3%/+11%), accept 0.73-0.77 vs 0.62-0.66; new n-max 3 173.8/181.5/208.5; new n-max 4 184.8/166.8/221.1 -> keep n-max 2 (ties n-max 4 on review, steadiest runs, shorter drafts cost less with 2 slots busy).
+Tools 6/6 on every config and on live prod. VRAM 22977 MiB unchanged.
+Rollback: profile backup `qwen4-35b-a3b.yml.bak-20261208-pre-mtp1207`.
+
+### HC_POST fusion on the Vulkan backend (2026-12-07)
+Live in prod since 2026-12-07 12:20 AM CT. Image `sayso/llama.cpp:b13024-d2t-fuse-vulkan`, patch `patches/0022-vulkan-hc-post-sigmoid-scale-fusion.patch`: a Vulkan 3-op SIGMOID->SCALE->DSV4_HC_POST fusion, a port of upstream CUDA commit a8fd0643e.
+Greedy temp-0 output identical 3/3; A/B +0.5-1% (review 165->166.5, gen 161->162 tok/s), total GPU time -2.3%, tools 6/6.
+Rollback: profile backup `qwen4-35b-a3b.yml.bak-20261207-pre-fuse`.
+Cumulative vs the 2026-12-04 starting profile (127/122/170 review/gen/edit): review +34%, gen +36%, edit +14%.
+
+### Draft-vocab trim for the MTP draft (2026-12-06)
+Live in prod since 2026-12-06 9:58 PM CT. Image `sayso/llama.cpp:b13024-d2t-vulkan`, patch `patches/0021-qwen4exp-mtp-d2t.patch` (d2t condition fixed for embedded MTP). Model dir `UD-IQ4_XS-d2t`: shard 1 rewritten by `bench/d2t_trim.py`, adding `blk.40.nextn.shared_head_head` and a d2t i32 tensor; the K=32768 top tokens are tallied by `bench/d2t_token_freq.py` from 14.3M Pi-session tokens, plus 276 specials = 33038 tokens, coverage 99.95%; shard 2 hardlinked.
+This eliminates the draft lm_head q6_K m=248320 matvec (476 us per call).
+Idle-host sweep 2026-12-07 (review/gen/edit): b13024 155/156/191 vs d2t 170/166/194. Accept 0.66 vs 0.68. Tools 6/6.
+On d2t: n-max 3 = 162/157/217, n-max 4 = 133/127/204 (accept 0.50/0.40) -> keep n-max 2.
+Rollback: profile backup `qwen4-35b-a3b.yml.bak-20261207-pre-d2t`.
+
+### llama.cpp b13024, qwen4exp MTP hnorm fix (2026-12-06)
+Live in prod since 2026-12-06 9 PM CT: prod moved to upstream llama.cpp b13024 (qwen4exp MTP hnorm fix). MTP accept 0.62 -> 0.68. Idle-host A/B: edit 166->191, review 150->154, gen 157->155 tok/s. Tried n-max 3: edit 213 but review/gen -10%, rejected.
+Rollback: profile backup `qwen4-35b-a3b.yml.bak-20261207-pre-b13024`.
+
+### Qwen4-35B-A3B on llama.cpp Vulkan (2026-12-04)
+Prod default since 2026-12-04 5:46 PM CT. Image `sayso/llama.cpp:ggml-b12977-vulkan` (= ghcr.io/ggml-org/llama.cpp:server-vulkan, build b12977, commit 1579b0254). Model unsloth UD-IQ4_XS: 19.1 GiB GPU shard + 10.7 GiB n-gram/Engram table shard.
+Host profile `/srv/llm/sayso/scripts/llm-host/profiles/qwen4-35b-a3b.yml`, activated by symlink `/srv/llm/run/llama-compose.active` then `gpu serve`. Rollback: `gpu stop; ln -sfn /srv/llm/sayso/scripts/llm-host/profiles/qwen3.8-27b-pi.yml /srv/llm/run/llama-compose.active; gpu serve`.
+Key flags: `--override-tensor per_layer_token_embd=CPU`, `--lazy-mode on` (the n-gram table stays in host RAM, an explicit user-approved exception to the GPU-only rule), `--no-mmproj`, `-ngl 99`, `-fa on`, KV q8_0 (main and draft), `--ubatch-size 256`, `--ctx-size 196608 --parallel 2 --kv-unified`, `--ctx-checkpoints 8`, `--cache-ram 4096`, `--backend-sampling`.
+Speculative decoding uses the MTP layer embedded in the unsloth GGUF (no `--model-draft`): `--spec-type draft-mtp,ngram-map-k --spec-ngram-map-k-size-n 16 --spec-draft-n-max 2 --spec-draft-sampling probabilistic`.
+Sampling temp 1.0, top-p 0.95, top-k 20, min-p 0, no penalties. `--reasoning-effort high`. Chat template `chat_template.pi.jinja` maps Pi efforts (medium->high, minimal->low, none/off or enable_thinking=false -> thinking off; the stock template only accepts xhigh/high/low/off). VRAM 22922 MiB at load.
+
+Speed, SOLO ~24k depth, thinking on, tok/s (edit/review/gen):
+- Starting profile 170/127/122; tuned profile 202/165/157 (+19/+30/+28%).
+- PAIR ~205 combined; prefill ~1620 tok/s at 24k.
+- Versus Qwen3.8-27B-pi (thinking, medium): SOLO edit 154 vs 89, review 144 vs 81.
+- Depth (1 stream, decode/prefill tok/s): 30k 122/1779, 106k 100/1268, 162k 90/741, 196k 77/338.
+
+Quality: Qwen4 at reasoning high scored repo eval 10/10, same as Qwen3.8-pi, but used 1.8x output tokens and +65% wall time (3468 vs 2104 s). Tools 6/6.
+Decode is power-capped: 292-294 W at the 294 W cap; raising the cap needs root and was not done.
+
+### Faster speculative rounds on Nib (2026-12-02)
+Image `sayso/nib:v0.4.1-kopt`, patch `patches/0016`. Changes:
+- Fused verify KV prep: KV store, short conv, q prep and r reltable prep in one kernel.
+- The batched mix+QKV launcher runs in coresident row groups instead of falling back to per-row launches.
+- Padded LDS stride in the m-row lm_head GEMV used by verify and the drafter.
+
+Output is bit-identical (selftest: verify rows identical to sequential decode, rollback exact; same generated token ids).
+Why: an in-process stage timer (`NIB_STAGE_PROF=1`, needs `--no-graph`, off in prod) showed verify at m=2 cost 13.1 ms vs 9.5 ms for a decode step, with QKV, FFN routing and per-row extras far above decode, and the draft at 3.0 ms.
+
+- nib gen on a 125,698-token prompt: 150.6 -> 167.5 tok/s; draft 3.04 -> 2.35 ms, verify 16.28 -> 15.0 ms per round, tok/round 3.00 unchanged.
+- Production A/B at ~126k (two alternating rounds vs v0.4.1-mpark): gen 193.3/193.1 -> 215.1/215.0, review 114.8/114.8 -> 126.2/126.1, edit 159.8/159.9 -> 177.1/177.0 tok/s (+10-11%).
+- 3-conversation replay 30/30 replies identical; server, park, tool and vision tests pass.
+
+Rollback: profile backup `inkling-2-mini.yml.bak-20261202-pre-kopt`.
+
+### Multi-park conversation cache on Nib (2026-12-01)
+Image `sayso/nib:v0.4.1-mpark`, `NIB_PARK_MAX=2`. Up to two evicted conversations share a 99,968-token VRAM pool (LRU; conversations under 4,096 tokens are not parked).
+A restore lands the parked rows in slot-0 spare rows, so the pool never has to hold both. The first version restored only every other request in a 3-conversation rotation for that reason.
+
+Replay of the 2026-12-01 production request trace (219 requests over 32 conversations, same order and prompt sizes, mean prompt 36.6k tokens, temp 0, max_tokens 256):
+- Total 2,092.9 s -> 972.5 s (2.15x, 54% less time).
+- Prompt reading 1,858.5 -> 731.2 s. Full re-reads (>4k new tokens) 205 -> 98.
+- Against each conversation served alone on the old build (the never-evicted reference): identical replies 166/219 vs 109/219 for the old build; conversations fully identical 22/32 vs 19/32. Cold re-reads shift numerics slightly; restores are bit-exact.
+
+3-conversation replay (44k/47k/28k growing, 30 requests): 423.1 s -> 182.7 s; 29/30 replies identical to each-alone vs 21/30.
+Solo ~126k gen/review/edit 193.0/114.6/159.7 tok/s (unchanged), tools and vision ok, free VRAM 2.8 -> 0.7 GiB.
+Rollback: profile backup `inkling-2-mini.yml.bak-20261201-pre-mpark`.
+
+### Parked conversation cache on Nib (2026-12-01)
+Why: the 2026-12-01 prod log showed 64% of server time was prompt reading, and 95% of that was full re-reads from two Pi conversations alternating on the single slot.
+On slot-0 eviction the conversation's state (global KV rows, SWA rings, short-conv histories, Quest page metadata, DFlash 2 ring, restore point) moves to a VRAM park area and is swapped back on return.
+
+Two conversations 49k -> 63k and 21k -> 35k alternating, 20 requests: 249.4 s -> 60.3 s; replies 20/20 identical to each conversation alone. Solo speeds unchanged.
+Superseded the same day by multi-park.
+
+### Inkling-2-Mini on Nib (2026-12-01)
+Initial stack on Nib v0.4.1 + patch 0012 (API auth, retry reuse; park patches 0014/0015 were added the same day, see above): pi-adapted weights, DFlash 2 drafter, 1 slot x 163840, q8_0 KV, sparse 224, ubatch 1024, `NIB_NGRAM=0`.
+Solo ~126k-token gen 193 / review 115 / edit 160 tok/s; prefill ~3,570 tok/s.
+Identical retry 0.09 s instead of a 35 s re-read.
 
 ### One slot, 163840 context (2026-11-12)
 The user chose a single-stream focus. VRAM 23999 MiB vs 24285 with 2 slots, since one recurrent state is gone.
@@ -99,6 +182,34 @@ Traffic is ~70% single-stream, so the weighted gain is smaller than the PAIR fig
 
 ## Rejected (measured)
 
+### Host-side knobs and host-gap profile (2026-12-08)
+- Same A/B, old MTP base: `--no-spec-draft-backend-sampling` 163.4/160.0/187.2 (-3%); `GGML_VK_DISABLE_GRAPH_OPTIMIZE=1` 165.9/160.8/186.5 (-1..-3%).
+- Host-gap profile (perf from a CAP_PERFMON sidecar container, symbols from the image libraries): per ~15 ms decode step the main thread spends ~10 ms on CPU, mostly overlapped with the GPU; serial host time is ~2-2.5 ms: MTP graph rebuilds ~0.7 ms (catch-up and draft alternate on the draft context, and graph reuse only matches the previous graph, so MTP graphs are never reused), draft sampling plus syncs ~0.8 ms, target graph rebuilds ~0.25 ms (target reuse is ~97% single-stream), input setup ~0.35 ms.
+- Re-recording Vulkan commands for the 2530-node verify graph is the largest CPU cost (~30%) but overlaps GPU work.
+
+### Qwen4-35B-A3B experiments, no gain (2026-12-07)
+- `--spec-draft-p-min 0.5` with probabilistic draft-mtp, n-max 3: edit 181 / review 121 / gen 112 vs 184/168/161 (accept 0.69, but drafts drop to 0 when the sampled top-1 is below p). Do not combine p-min with probabilistic draft sampling.
+- n-gram key-size sweep (one round, host loaded; edit/review/gen): size-n 16 170/155/149 vs 4: 140/113/142, 6: 133/125/145, 8: 150/141/146, 12: 154/152/146, +ngram-mod 170/150/140 -> keep 16. In the edit bench, drafts are almost all MTP; n-gram rarely fires.
+- Merged expert gate/up (`bench/gguf_merge_gate_up.py` -> UD-IQ4_XS-d2t-gu, 41 layers; the loader reads `ffn_gate_up_exps` natively): greedy 3/3 identical, tools 6/6, but A/B flat (review 152.2-152.9 vs 151.2-153.0, gen 147.8-149.8 vs 148.1-150.2, edit 172-176 vs 171-176); MUL_MAT_ID 107.3->101.6 ms, total GPU -0.5%. Not adopted.
+
+### Qwen4-35B-A3B tuning, no gain (2026-12-04)
+- Default ubatch 512 at 196608 spills ~620 MiB to GTT; ubatch 1024 spills 3 GiB and halves decode.
+- `--spec-draft-n-max` 1/3/4: no better than 2. Greedy draft with `--spec-draft-p-min`: no gain. ngram-mod: no gain. MTP-only: no gain. Draft KV q4_0: no gain.
+- `GGML_VK_FORCE_MMVQ` / `GGML_VK_DISABLE_MMVQ` / `GGML_VK_MAX_NODES_PER_SUBMIT` / `GGML_VK_KEEPALIVE` / `GGML_VK_ENABLE_MEMORY_PRIORITY`: no gain.
+- ROCm image OOMs at 196608 (no GTT fallback). Q4_K_XL does not fit with MTP + context.
+- bartowski Q4_0 was +3-7% on review/gen, but quality is unchecked; not used.
+- A Vulkan matvec workgroup-size patch for small q8_0 shapes (RDNA3, m<=1024 k>=2048 -> large workgroup) passed test-backend-ops 170/170 but was flat end to end (review 151 vs 151); discarded. Small n=3 matvecs (4-8 us) look dispatch-bound.
+
+### Round-speed ideas that did not help on Nib (2026-12-02)
+- Per-row verify fallbacks: INKLING_VROW_QKV 129.8, INKLING_VROW_MOE 132.8 vs 150.9 tok/s.
+- Software prefetch in the verify QKV GEMV, drafter attention tile 16->32, lm_head prefetch depth 3->6, row-group fallback for the FFN router launchers: all within noise of 166.6.
+- Drafter GEMV block size by row count plus interleaved attention scores: slower (165.0, draft 2.35 -> 2.62 ms).
+- Verify MoE is close to its weight-read cost; further decode gains need higher drafter acceptance (tok/round 3.0 at avg_m 3.65).
+
+### Prompt-lookup n-gram drafts on Nib (2026-12-01)
+Host-side n-gram candidates mixed into DFlash 2 solo rounds. The first round never fired; the second regressed gen.
+Kept in the code (patch 0013) but off: `NIB_NGRAM=0`.
+
 ### Context sweep, 2 slots (2026-11-12)
 KV costs 36 KiB per token: 16 attention layers, 4 KV heads x 256 at q8_0, plus the MTP layer.
 
@@ -144,3 +255,7 @@ KV costs 36 KiB per token: 16 attention layers, 4 KV heads x 256 at q8_0, plus t
 - Remaining per-cycle cost (solo, ~36 ms): weights ~25 ms, dispatch ~7 ms, draft steps ~4 ms. The draft lm_head (q4_0, 248k x 5120) is bandwidth-bound at ~880 GB/s.
 - Open ideas: fine-tune the MTP head on real traffic (higher acceptance, est. +15-20%, needs training and a parity harness), and dispatch/launch overhead.
 - `hfbench.py` disables thinking, but about two-thirds of real output is thinking, so review SOLO is the closest proxy for real traffic.
+- Open ideas for Qwen4-35B-A3B (not done): raising the power cap (needs root), SCALE->SILU fusion in hc_mix (~1%), and fine-tuning the MTP head on real traffic. The draft-head vocabulary shortlist is done: the draft-vocab trim entry (2026-12-06).
+- Host gap (2026-12-08 profile): the largest serial item is MTP graph rebuilds (~0.7 ms/step, ~4-5%); a fix needs per-shape scheduler state on the draft context, not just a graph cache.
+- Qwen4 prod tok/s drops about 9% when heavy CPU/RAM jobs run on the llm VM, because the n-gram table lives in host RAM.
+- Decode anatomy (2026-12-07): the verify graph is ~11.9 ms with 2530 nodes (~62 per layer); matvecs ~6 ms; tiny ops (~2 us each) ~5-6 ms. The GPU is ~80% busy in decode at ~260 W (cap 294 W), so ~20% is host-side step gap, out of scope per AGENTS.md.
