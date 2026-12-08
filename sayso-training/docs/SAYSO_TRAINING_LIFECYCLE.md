@@ -85,8 +85,8 @@ on the same cases. The candidate passes only if, against the champion:
 - promotion: it wins more discordant cases than it loses, and no category
   loses more than 2 cases net;
 - regression: it loses at most 2 cases net;
-- every release suite: no case gains a zero-tolerance safety flag;
-- context: it passes the 100% context gate.
+- safety flags: no release suite gains a zero-tolerance safety flag on a sensitive case, and other flags are judged per suite against the champion (see PIPELINE.md section 5);
+- context: it loses no case the champion passes (paired, same-case; there is no absolute 100% context gate).
 
 The absolute `gates.yaml` thresholds are still reported per suite, but they no
 longer decide release. The report includes per-suite wins, losses, and a sign-test
