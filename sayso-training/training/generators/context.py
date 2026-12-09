@@ -18,6 +18,8 @@ configure()
 from sayso_contract import area_context as _area_context
 from sayso_contract import compact_prompt
 
+from compact_format import compact_training_row
+
 AreaContext = _area_context.AreaContext
 build_area_context = _area_context.build_area_context
 render_system_prompt = _area_context.render_system_prompt
@@ -129,8 +131,6 @@ def serialize_context(home: dict[str, Any], utterance: str = "") -> str:
 
 
 def system_prompt(home: dict[str, Any], utterance: str = "") -> str:
-    if _prompt_format == "compact":
-        return compact_system_prompt(home, utterance)
     return serialize_context(home, utterance)
 
 
@@ -146,7 +146,7 @@ def prompt_format() -> str:
 
 
 def prompt_contract() -> str:
-    return COMPACT_CONTRACT if _prompt_format == "compact" else PRODUCTION_CONTRACT
+    return PRODUCTION_CONTRACT
 
 
 def compact_home(home: dict[str, Any]) -> dict[str, Any]:
@@ -187,23 +187,7 @@ def compact_system_prompt(home: dict[str, Any], utterance: str = "") -> str:
 
 
 def emit_compact_row(row: dict[str, Any]) -> dict[str, Any]:
-    tools = row.get("tools") or []
-    messages = []
-    for message in row.get("messages") or []:
-        message = dict(message)
-        calls = message.get("tool_calls")
-        if calls:
-            message["tool_calls"] = [
-                {
-                    **call,
-                    "function": {
-                        **call["function"],
-                        "name": compact_prompt.plain_name(call["function"]["name"]),
-                    },
-                }
-                for call in calls
-            ]
-        if message.get("role") == "tool" and isinstance(message.get("content"), str):
-            message["content"] = compact_prompt.strip_tool_namespaces(message["content"], tools)
-        messages.append(message)
-    return {**row, "messages": messages, "tools": compact_prompt.plain_tool_specs(tools)}
+    compact_row = compact_training_row(row)
+    metadata = dict(compact_row.get("metadata") or {})
+    metadata["contract"] = COMPACT_CONTRACT
+    return {**compact_row, "metadata": metadata}

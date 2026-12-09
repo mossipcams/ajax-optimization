@@ -175,14 +175,17 @@ the promotion suite versus 421 for the v18 champion (47 gains, 21 losses), conte
 ### Compact prompt contract (generator)
 
 `GENERATION_CONFIG` points at `training/configs/generation/full_sft_v18_compact.yaml`
-(`prompt_format: compact`, contract tag `compact_v2`). The generator renders the home-llm prompt
-the v18 model was trained on through the vendored SaySo's `sayso_contract.compact_prompt` (SaySo PR #244,
-pinned `4a4b002`): persona `You are 'Al', ...`, `Devices:`, no-area lines, `## Area: X` groups, the
+(`prompt_format: compact`, contract tag `compact_v2`). Generation draws the same sayso corpus as a config without
+`prompt_format`: every generation-time decision (area-slice classification that reads the Area context,
+token-budget fast path, dedup, allocation) sees the sayso `Static Context` rendering, and
+`./sayso generate` converts rows to the home-llm prompt only at emit, via
+`homellm_format.homellm_training_row` (the vendored SaySo's `sayso_contract.compact_prompt`, SaySo PR #244,
+pinned `f186ba3`): persona `You are 'Al', ...`, `Devices:`, no-area lines, `## Area: X` groups, the
 pinned date line, and `User instruction:`; messages are `[system, user]` with no Area context block, and
 tools are plain names via `plain_tool_specs`. The device list keeps the v18 training shape (context
 entities included, calendar/script domains excluded, states rendered `unknown`), which differs from
-SaySo eval goldens (raw entities) by user decision. `./sayso generate` produces compact rows without a
-conversion step, and `validate_emitted_row` checks the emitted rows against `ALLOWED_HASS_TOOLS`.
+SaySo eval goldens (raw entities) by user decision. Emitted compact rows carry `metadata.contract: compact_v2`,
+and `validate_emitted_row` checks the emitted rows against `ALLOWED_HASS_TOOLS`.
 Sayso-format configs (`prompt_format` absent or `sayso`) are
 unchanged. Invariant 18 in [docs/PIPELINE.md](docs/PIPELINE.md) records the contract.
 `training/compact_format.py` and the `prompt_format: compact` export hook stay for the in-flight

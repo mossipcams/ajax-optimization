@@ -8,6 +8,7 @@ import pytest
 import yaml
 
 from compact_format import compact_training_row
+from homellm_format import homellm_training_row
 from generators.config import GeneratorConfig
 from generators.context import (
     compact_home,
@@ -18,6 +19,7 @@ from generators.context import (
     set_prompt_format,
     system_prompt,
 )
+from generators.pipeline import run_build, run_generation
 from generators.rendering import render_example, scenario_to_spec
 from generators.scenarios import build_scenario
 from generators.validation import (
@@ -149,7 +151,7 @@ def test_compact_home_matches_eval_construction():
 
 def test_compact_system_prompt_is_compact_prompt_render():
     set_prompt_format("compact")
-    prompt = system_prompt(FIXTURE_HOME, UTTERANCE)
+    prompt = compact_system_prompt(FIXTURE_HOME, UTTERANCE)
     expected = compact_prompt.render_system_prompt(
         compact_home(FIXTURE_HOME),
         compact_prompt.current_date_line(datetime(2026, 1, 1, 12, 0)),
@@ -161,7 +163,7 @@ def test_compact_system_prompt_is_compact_prompt_render():
 
 def test_compact_device_lines_cover_aliases_no_area_and_exclusions():
     set_prompt_format("compact")
-    lines = system_prompt(FIXTURE_HOME, UTTERANCE).split("\n")
+    lines = compact_system_prompt(FIXTURE_HOME, UTTERANCE).split("\n")
     assert "light.bob_s_lamp 'Bob's Lamp' = unknown" in lines
     assert "## Area: Hallway" in lines
     assert "fan.hallway_fan 'Hallway Fan' = unknown;" in lines
@@ -190,14 +192,14 @@ def test_self_alias_is_kept_as_the_eval_builds_it():
         "context_entities": [],
     }
     set_prompt_format("compact")
-    lines = system_prompt(home, "turn on the desk lamp").split("\n")
+    lines = compact_system_prompt(home, "turn on the desk lamp").split("\n")
     assert "light.desk_lamp 'Desk Lamp' = unknown;" in lines
     assert "light.desk_lamp 'reading lamp' = unknown;" in lines
 
 
 def test_compact_static_entities_parse_from_structured_render():
     set_prompt_format("compact")
-    entries = {tuple(entry["names"]): entry for entry in _static_entities(system_prompt(FIXTURE_HOME, UTTERANCE))}
+    entries = {tuple(entry["names"]): entry for entry in _static_entities(compact_system_prompt(FIXTURE_HOME, UTTERANCE))}
     kitchen = entries[("Kitchen Counter Lights", "kitchen lights")]
     assert kitchen["domain"] == "light"
     assert kitchen["areas"] == ["Kitchen"]
@@ -208,7 +210,7 @@ def test_compact_static_entities_parse_from_structured_render():
 
 def test_compact_gates_reject_unknown_area_and_unoffered_tool():
     set_prompt_format("compact")
-    system = system_prompt(FIXTURE_HOME, UTTERANCE)
+    system = compact_system_prompt(FIXTURE_HOME, UTTERANCE)
     assert gate_areas(_manual_row(system, [_call("HassTurnOn", {"area": "Kitchen"})])) is None
     assert gate_areas(_manual_row(system, [_call("HassTurnOn", {"area": "Garage"})])) == "unknown_area"
     assert gate_offered_tools(_manual_row(system, [_call("HassTurnOn", {})])) == "unoffered_tool"
@@ -224,7 +226,7 @@ HASS_TURN_ON_TOOL = {
 
 def test_emitted_row_gate_rejects_namespaced_and_unknown_tools():
     set_prompt_format("compact")
-    system = system_prompt(FIXTURE_HOME, UTTERANCE)
+    system = compact_system_prompt(FIXTURE_HOME, UTTERANCE)
     good = _manual_row(system, [_call("HassTurnOn", {"name": "Bob's Lamp"})], [HASS_TURN_ON_TOOL])
     good["messages"].append({"role": "tool", "content": json.dumps({"result": "ok"}), "tool_call_id": "call_1"})
     assert validate_emitted_row(good) is None
@@ -268,8 +270,9 @@ def test_compact_rows_match_sayso_rows_rendered_from_same_scenario(capability, o
     sayso_row = render_example(_named_spec(capability, operation, template))
     set_prompt_format("compact")
     compact_row = render_example(_named_spec(capability, operation, template))
-    assert compact_row["metadata"]["contract"] == "compact_v2"
-    emitted = emit_compact_row(compact_row)
+    assert compact_row == sayso_row
+    emitted = emit_compact_row(sayso_row)
+    assert emitted["metadata"]["contract"] == "compact_v2"
     converted = compact_training_row(sayso_row)
     assert emitted["messages"][1:] == converted["messages"][1:]
     assert emitted["tools"] == converted["tools"]
@@ -283,7 +286,7 @@ def test_compact_rows_match_sayso_rows_rendered_from_same_scenario(capability, o
 
 def test_gate_accepts_compact_rows_from_generator():
     set_prompt_format("compact")
-    row = render_example(_named_spec("lights", "turn_on", "Turn on the {name}."))
+    row = emit_compact_row(render_example(_named_spec("lights", "turn_on", "Turn on the {name}.")))
     assert gate_offered_tools(row) is None
     assert gate_areas(row) is None
     system_lines = row["messages"][0]["content"].split("\n")
@@ -317,9 +320,15 @@ def test_generator_config_rejects_unknown_prompt_format(tmp_path):
     set_prompt_format("sayso")
 
 
-def test_compact_system_prompt_helper_matches_system_prompt():
+def test_generation_keeps_sayso_rendering_in_compact_format():
+    set_prompt_format("sayso")
+    sayso_prompt = system_prompt(FIXTURE_HOME, UTTERANCE)
     set_prompt_format("compact")
-    assert system_prompt(FIXTURE_HOME, UTTERANCE) == compact_system_prompt(FIXTURE_HOME, UTTERANCE)
+    assert system_prompt(FIXTURE_HOME, UTTERANCE) == sayso_prompt
+    assert prompt_contract() == "production_v3"
+    compact_prompt_text = compact_system_prompt(FIXTURE_HOME, UTTERANCE)
+    assert compact_prompt_text != sayso_prompt
+    assert "Static Context" not in compact_prompt_text
 
 
 def test_sayso_format_row_bytes_unchanged_by_compact_path():
@@ -398,3 +407,38 @@ def test_preflight_still_rejects_compact_rows_missing_core_tools(tmp_path):
     report, errors = _preflight_rows(tmp_path, [compact])
     assert report["invalid_rows"] == 1
     assert any("missing core tools ['intent__HassTurnOff']" in error for error in errors)
+
+
+def test_same_seed_four_hundred_rows_match_homellm_conversion(tmp_path):
+    def recipe(name: str) -> Path:
+        text = (ROOT / "configs" / "generation" / f"{name}.yaml").read_text(encoding="utf-8")
+        text = text.replace("count: 40000", "count: 400")
+        text = text.replace("min_positive_per_operation: 40", "min_positive_per_operation: 0")
+        text = text.replace("min_positive_per_tool: 100", "min_positive_per_tool: 0")
+        text = text.replace("min_behavior_share: 0.003", "min_behavior_share: 0.0")
+        text = text.replace("get_datetime_positive_min: 150", "get_datetime_positive_min: 1")
+        path = tmp_path / f"{name}-400.yaml"
+        path.write_text(text, encoding="utf-8")
+        return path
+
+    raw = {}
+    for name in ("full_sft_v18", "full_sft_v18_compact"):
+        config = GeneratorConfig.from_yaml(recipe(name), repo_root=REPO)
+        raw[name] = run_generation(config)["rows"]
+    assert len(raw["full_sft_v18"]) == 400
+    assert raw["full_sft_v18"] == raw["full_sft_v18_compact"]
+
+    config = GeneratorConfig.from_yaml(recipe("full_sft_v18_compact"), repo_root=REPO)
+    output = tmp_path / "compact.jsonl"
+    config.output_path = output
+    config.manifest_path = tmp_path / "compact.manifest.json"
+    run_build(config)
+    written = [
+        json.loads(line) for line in output.read_text(encoding="utf-8").splitlines() if line
+    ]
+    assert len(written) == 400
+    for sayso_row, compact_row in zip(raw["full_sft_v18"], written):
+        expected = homellm_training_row(sayso_row)
+        assert compact_row["messages"] == expected["messages"]
+        assert compact_row["tools"] == expected["tools"]
+        assert compact_row["metadata"]["contract"] == "compact_v2"
