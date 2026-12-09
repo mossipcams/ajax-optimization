@@ -108,7 +108,8 @@ deploying either. The parent's 4-slot/128k KV constraints apply to serving.
 
 `scripts/publish_model.sh` targets releases in `mossipcams/SaySo` and updates
 constants in the submodule checkout. Publishing therefore leaves that checkout
-dirty for a separate upstream review; it does not update the recorded gitlink.
+dirty for a separate upstream review; it does not update the recorded gitlink. Its
+`DEFAULT_MODEL_SHA256` rewrite accepts both the single-line and parenthesized forms.
 
 ## home-llm eval harness
 
@@ -122,10 +123,10 @@ existing SaySo scorer. Serve a model with llama-server and point the harness at 
 # acon96/Home-FunctionGemma-270m GGUF: the GGUF embeds the FunctionGemma chat template
 llama-server -m Home-FunctionGemma-270m.q4_0.gguf --jinja --port 8080
 
-# SaySo champion (SaySo LFM v18 350M Q4_K_M,
-# /srv/llm/lfm/runs/sayso-promotion/SaySo-LFM-v18-350M-Q4_K_M.gguf): trained on the
-# native SaySo prompt, not the home-llm format, so it emits non-home-llm text here
-llama-server -m SaySo-LFM-v18-350M-Q4_K_M.gguf --jinja --port 8080
+# SaySo champion (SaySo LFM v20 350M Q4_K_M,
+# /srv/llm/lfm/runs/sayso-promotion/SaySo-LFM-v20-350M-Q4_K_M.gguf): trained on the
+# compact (home-llm text) prompt, release model-v5
+llama-server -m SaySo-LFM-v20-350M-Q4_K_M.gguf --jinja --port 8080
 
 python scripts/homellm_eval.py --base-url http://127.0.0.1:8080/v1 --model <model-id> \
   --label home-functiongemma-270m --out /tmp/homellm-eval.json
@@ -162,6 +163,14 @@ run. Mapping plain tool names for native (as the harness does) gives 401 (+7, al
 script calls); excluding script and unavailable cases gives 385 vs 404. One training
 seed per format. The home-llm format has no satellite area: 8 wrong_target_area
 flags vs 0 for native.
+
+### Champion v20
+
+`eval.champion` in `training/configs/training_baseline.json` is SaySo LFM v20 350M Q4_K_M
+(`prompt_format: compact`, release `model-v5`, promoted by manual override 2026-12-09): 447/530 on
+the promotion suite versus 421 for the v18 champion (47 gains, 21 losses), context 15/16 versus 14,
+8 `wrong_target_area` flags versus 0. v18 is its `previous_champion`. Details in
+[training/TRAINING_LOG.md](training/TRAINING_LOG.md).
 
 ### Compact prompt contract (generator)
 

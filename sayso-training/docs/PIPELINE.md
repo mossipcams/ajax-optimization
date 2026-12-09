@@ -202,7 +202,9 @@ with the profile recipe below. The full run also passes `--promotion-record`. Ev
 - **Outputs / notes:** publishing targets releases in the upstream repo and leaves that submodule
   checkout dirty for a separate upstream review; it does not update the recorded gitlink. Promotion,
   deployment, and shipping are distinct decisions — record which applies; never infer promotion from
-  the fact that a model is serving or published.
+  the fact that a model is serving or published. The `DEFAULT_MODEL_SHA256` rewrite accepts the
+  single-line and the parenthesized form and writes the parenthesized form. Current training champion:
+  SaySo LFM v20 350M (`eval.champion`, manual override 2026-12-09, release `model-v5`).
 
 ## Changing an invariant
 
