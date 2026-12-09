@@ -850,3 +850,23 @@ losses); scorer flags and tool-contract checks decide no case in either run.
 Mapping plain tool names for native (as the harness does) gives 401 (+7, all script
 calls); excluding script and unavailable cases gives 385 vs 404. The home-llm
 format has no satellite area: 8 wrong_target_area flags vs 0 for native.
+
+## Champion: SaySo LFM v20 350M Q4_K_M — 2026-12-09
+
+User directive (publish + SaySo PR) promoted the v18-corpus retrain on the SaySo compact prompt
+(trained home-llm text, SaySo PR #244) to `eval.champion` in `training/configs/training_baseline.json`
+with `prompt_format: compact`; v18 moved under `previous_champion`. Trained outside `./sayso train`,
+so `./sayso promote-model` could not act (`promotion_mode: manual_override`). Recipe: lr 2e-5, warmup
+0.1, batch 1, accum 18, merge views, cutoff 8320, `__speed` trainer; checkpoint
+`/srv/llm/lfm/runs/sayso-promotion/v350m-v18-homellm-merged-full/final`, dataset run
+`20261118T234543Z-3945d6fc`, SaySo commit `f186ba3`. Published as SaySo release `model-v5`
+(sha256 `72afbfaf…ee841`); the SaySo default-model switch is a pending PR.
+
+| Suite (Q4_K_M, CPU) | v20 | v18 champion |
+|---|---|---|
+| promotion 530 | 447 (raw 423) | 421 (raw 391) |
+| context 16 | 15 | 14 |
+
+Paired on promotion: 47 gains, 21 losses. Known weakness: 8 `wrong_target_area` (the compact prompt has
+no Area context block) versus 0 for v18. Results:
+`/srv/llm/lfm/exp/homellm_native/src/vendor/SaySo/evals/results/20261209T160143Z-f1d45a92`.

@@ -202,7 +202,9 @@ with the profile recipe below. The full run also passes `--promotion-record`. Ev
 - **Outputs / notes:** publishing targets releases in the upstream repo and leaves that submodule
   checkout dirty for a separate upstream review; it does not update the recorded gitlink. Promotion,
   deployment, and shipping are distinct decisions — record which applies; never infer promotion from
-  the fact that a model is serving or published.
+  the fact that a model is serving or published. The `DEFAULT_MODEL_SHA256` rewrite accepts the
+  single-line and the parenthesized form and writes the parenthesized form. Current training champion:
+  SaySo LFM v20 350M (`eval.champion`, manual override 2026-12-09, release `model-v5`).
 
 ## Changing an invariant
 
@@ -280,10 +282,16 @@ direction rather than proceeding.
     tree and the same `vendor/SaySo` gitlink (`sayso_commit`) as the snapshot. Defined by
     `check_trainable` in `training/dataset_gates.py` and the call in `cmd_train` in `sayso`.
 
-18. **Prompt contract: the generator renders the trained home-llm prompt (SaySo #244, user-approved 2026-12-08).** A generation
+18. **Prompt contract: generation draws the sayso corpus and converts at emit (`compact_v2`, SaySo #244, user-approved 2026-12-08).** A generation
     config with `prompt_format: compact` (`training/configs/generation/full_sft_v18_compact.yaml`, the
-    `GENERATION_CONFIG` default) renders every canonical row's system message with the vendored SaySo's
-    `compact_prompt.render_system_prompt` (SaySo PR #244, pinned `4a4b002`), the exact home-llm prompt the
+    `GENERATION_CONFIG` default) generates byte-identical rows to the same recipe without
+    `prompt_format`: every generation-time decision (area-slice classification that reads the Area
+    context, token-budget fast path, dedup, allocation) sees the sayso `Static Context` rendering, and
+    `prompt_contract()` stays `production_v3` during generation. Only at emit does `run_build` convert
+    each row through `generators.context.emit_compact_row` (`homellm_format.homellm_training_row`;
+    `training/compact_format.py:compact_training_row` is the same function), which renders the trained
+    home-llm prompt with the vendored SaySo's `compact_prompt.render_system_prompt` (SaySo PR #244,
+    pinned `f186ba3`), the exact home-llm prompt the
     v18 model was trained on: the persona line `You are 'Al', ...`, a `Devices:` list with no-area lines
     `entity_id 'Name' = state[;attr...]`, `## Area: X` groups, the pinned date line `The current time and
     date is 12:00 PM on Thursday January 01, 2026` (`compact_prompt.current_date_line(datetime(2026, 1, 1,
@@ -299,7 +307,7 @@ direction rather than proceeding.
     compact` export hook (`compact_format.py`) is kept for sayso-format corpora.
     `training/homellm_format.py` delegates to the vendored renderer, and
     `training/tests/test_compact_goldens.py` asserts the vendored runner reproduces a committed sample of
-    the home-llm goldens and that the generator matches the old home-llm path at the same seed. Defined by
+    the home-llm goldens and that same-seed generation matches the homellm conversion row for row. Defined by
     `prompt_format` in `training/generators/config.py`, `compact_home` and `compact_system_prompt` and
     `emit_compact_row` in `training/generators/context.py`, and `validate_emitted_row` in
     `training/generators/validation.py`.
