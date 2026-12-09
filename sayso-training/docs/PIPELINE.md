@@ -124,9 +124,12 @@ with the profile recipe below. The full run also passes `--promotion-record`. Ev
   | Profile | Base model (`trainer_model` basename) | `lr` | `warmup_ratio` | `batch` | `accum` | `extra_args` |
   |---|---|---|---|---|---|---|
   | `230m` (default) | `LFM2.5-230M-Base` | `5e-5` | `0.1` | `1` | `32` | none |
-  | `350m` | `LFM2.5-350M-Base-sayso` | `2e-5` | `0.1` | `1` | `18` | `--merge-views` |
+  | `350m` | `LFM2.5-350M-Base-sayso` | `2e-5` | `0.1` | `1` | `18` | `--merge-views --cutoff 9216` |
 
   Batch 1 with accumulation is used because batch 8 x accum 4 measured 23% slower per step on the 7900 XTX; ROCm SDPA has no flash kernel with a padding mask.
+  The `350m` `--cutoff 9216` covers the v20 champion corpus (longest row 8250 tokens, above the trainer
+  default 8192) with headroom for a regenerated corpus. Packing is off, so rows under the cutoff are never
+  truncated; the cutoff only gates admission (and eval-row filtering), leaving the model recipe unchanged.
 
 - **Trainer:** the trainer is full-parameter (`AutoModelForCausalLM.from_pretrained`, no adapter) with BF16 weights and
   compute (`dtype=torch.bfloat16`, `bf16=True`) and no FP32 master weights (`float32_mixed_precision` not set).
