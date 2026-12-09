@@ -12,4 +12,4 @@ models:
     warmup_ratio: 0.1
     batch: 1
     accum: 18
-    extra_args: ["--merge-views"]
+    extra_args: ["--merge-views", "--cutoff", "9216"]
