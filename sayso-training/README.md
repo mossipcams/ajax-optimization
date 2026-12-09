@@ -166,11 +166,15 @@ flags vs 0 for native.
 ### Compact prompt contract (generator)
 
 `GENERATION_CONFIG` points at `training/configs/generation/full_sft_v18_compact.yaml`
-(`prompt_format: compact`). The generator renders SaySo's compact prompt natively
-(`sayso_contract.compact_prompt`) from the structured home and emits plain tool names, so
-`./sayso generate` produces compact rows without a conversion step. The label gates read the
-compact device list and area block, and `validate_emitted_row` checks the emitted rows
-against `ALLOWED_HASS_TOOLS`. Sayso-format configs (`prompt_format` absent or `sayso`) are
+(`prompt_format: compact`, contract tag `compact_v2`). The generator renders the home-llm prompt
+the v18 model was trained on through the vendored SaySo's `sayso_contract.compact_prompt` (SaySo PR #244,
+pinned `4a4b002`): persona `You are 'Al', ...`, `Devices:`, no-area lines, `## Area: X` groups, the
+pinned date line, and `User instruction:`; messages are `[system, user]` with no Area context block, and
+tools are plain names via `plain_tool_specs`. The device list keeps the v18 training shape (context
+entities included, calendar/script domains excluded, states rendered `unknown`), which differs from
+SaySo eval goldens (raw entities) by user decision. `./sayso generate` produces compact rows without a
+conversion step, and `validate_emitted_row` checks the emitted rows against `ALLOWED_HASS_TOOLS`.
+Sayso-format configs (`prompt_format` absent or `sayso`) are
 unchanged. Invariant 18 in [docs/PIPELINE.md](docs/PIPELINE.md) records the contract.
 `training/compact_format.py` and the `prompt_format: compact` export hook stay for the in-flight
 provenance of `render_compact_v18.yaml`; do not pass that render config to a compact corpus.
