@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -9,8 +10,7 @@ import yaml
 from compact_format import compact_training_row
 from generators.config import GeneratorConfig
 from generators.context import (
-    area_context_for,
-    compact_devices,
+    compact_home,
     compact_system_prompt,
     emit_compact_row,
     prompt_contract,
@@ -27,7 +27,6 @@ from generators.validation import (
     validate_emitted_row,
 )
 from sayso_contract import compact_prompt
-from sayso_contract import area_context as sayso_area_context
 
 ROOT = Path(__file__).resolve().parents[1]
 REPO = ROOT.parent
@@ -85,12 +84,34 @@ FIXTURE_HOME = {
     ],
 }
 
-EXPECTED_DEVICES = [
-    {"name": "Kitchen Counter Lights", "aliases": ["kitchen lights"], "domain": "light", "area": "Kitchen"},
-    {"name": "Bob's Lamp", "aliases": [], "domain": "light", "area": None},
-    {"name": "Hallway Fan", "aliases": [], "domain": "fan", "area": "Hallway"},
-    {"name": "Front Door", "aliases": [], "domain": "lock", "area": "Hallway"},
-]
+EXPECTED_COMPACT_HOME = {
+    "entities": [
+        {
+            "name": "Kitchen Counter Lights",
+            "domain": "light",
+            "area": "Kitchen",
+            "aliases": ["kitchen lights"],
+        },
+        {
+            "name": "Bob's Lamp",
+            "domain": "light",
+            "area": None,
+            "aliases": [],
+        },
+        {
+            "name": "Hallway Fan",
+            "domain": "fan",
+            "area": "Hallway",
+            "aliases": [],
+        },
+        {
+            "name": "Front Door",
+            "domain": "lock",
+            "area": "Hallway",
+            "aliases": [],
+        },
+    ]
+}
 
 UTTERANCE = "turn on the kitchen lights"
 
@@ -102,7 +123,7 @@ def _manual_row(system: str, calls: list[dict] | None = None, tools: list[dict] 
     ]
     if calls:
         messages.append({"role": "assistant", "content": "", "train_on_turn": True, "tool_calls": calls})
-    return {"messages": messages, "tools": tools or [], "metadata": {"contract": "compact_v1"}}
+    return {"messages": messages, "tools": tools or [], "metadata": {"contract": "compact_v2"}}
 
 
 def _call(name: str, arguments: dict) -> dict:
@@ -113,31 +134,42 @@ def _call(name: str, arguments: dict) -> dict:
     }
 
 
-def test_compact_devices_match_eval_construction():
-    assert compact_devices(FIXTURE_HOME) == EXPECTED_DEVICES
+def test_compact_home_matches_eval_construction():
+    assert compact_home(FIXTURE_HOME) == EXPECTED_COMPACT_HOME
+    names = [entity["name"] for entity in EXPECTED_COMPACT_HOME["entities"]]
+    assert names == [
+        "Kitchen Counter Lights",
+        "Bob's Lamp",
+        "Hallway Fan",
+        "Front Door",
+    ]
+    assert "Movie Night" not in names
+    assert "Work Calendar" not in names
 
 
 def test_compact_system_prompt_is_compact_prompt_render():
-    from generators.context import area_context_for
-    from sayso_contract import area_context as area_module
-
     set_prompt_format("compact")
     prompt = system_prompt(FIXTURE_HOME, UTTERANCE)
-    area_block = area_module.render_area_context(area_context_for(FIXTURE_HOME, UTTERANCE))
-    assert prompt == compact_prompt.render_system_prompt(EXPECTED_DEVICES, area_block)
-    assert prompt.startswith("You are SaySo, a voice assistant that controls the devices in this home.")
-    assert prompt.split("\n")[-4:] == area_block.split("\n")
+    expected = compact_prompt.render_system_prompt(
+        compact_home(FIXTURE_HOME),
+        compact_prompt.current_date_line(datetime(2026, 1, 1, 12, 0)),
+    )
+    assert prompt == expected
+    assert prompt.startswith("You are 'Al', a helpful AI Assistant that controls the devices in a house.")
+    assert "Area context:" not in prompt
 
 
 def test_compact_device_lines_cover_aliases_no_area_and_exclusions():
     set_prompt_format("compact")
     lines = system_prompt(FIXTURE_HOME, UTTERANCE).split("\n")
+    assert "light.bob_s_lamp 'Bob's Lamp' = unknown" in lines
+    assert "## Area: Hallway" in lines
+    assert "fan.hallway_fan 'Hallway Fan' = unknown;" in lines
+    assert "lock.front_door 'Front Door' = unknown;" in lines
+    assert "## Area: Kitchen" in lines
+    assert "light.kitchen_counter_lights 'Kitchen Counter Lights' = unknown;" in lines
+    assert "light.kitchen_counter_lights 'kitchen lights' = unknown;" in lines
     text = "\n".join(lines)
-    assert "- Front Door (lock)" in lines
-    assert "- Hallway Fan (fan)" in lines
-    assert "- Kitchen Counter Lights (light), also called: kitchen lights" in lines
-    assert "## No area" in lines
-    assert "- Bob's Lamp (light)" in lines
     assert "Movie Night" not in text
     assert "Work Calendar" not in text
     assert "Static Context" not in text
@@ -158,7 +190,9 @@ def test_self_alias_is_kept_as_the_eval_builds_it():
         "context_entities": [],
     }
     set_prompt_format("compact")
-    assert "- Desk Lamp (light), also called: Desk Lamp, reading lamp" in system_prompt(home, "turn on the desk lamp").split("\n")
+    lines = system_prompt(home, "turn on the desk lamp").split("\n")
+    assert "light.desk_lamp 'Desk Lamp' = unknown;" in lines
+    assert "light.desk_lamp 'reading lamp' = unknown;" in lines
 
 
 def test_compact_static_entities_parse_from_structured_render():
@@ -204,9 +238,8 @@ def test_emitted_row_gate_rejects_namespaced_and_unknown_tools():
     assert validate_emitted_row(sayso_metadata) == "compact_contract_metadata"
     static_context = _manual_row(system.replace("Devices:", "Static Context:"))
     assert validate_emitted_row(static_context) == "compact_device_list_missing"
-    no_area_block = _manual_row(system.rsplit("\nArea context:", 1)[0])
-    no_area_block["metadata"] = {"contract": "compact_v1"}
-    assert validate_emitted_row(no_area_block) == "compact_area_block_missing"
+    no_tail = _manual_row(system.rsplit("\nUser instruction:", 1)[0])
+    assert validate_emitted_row(no_tail) == "compact_prompt_tail_missing"
 
 
 def _named_spec(capability: str, operation: str, template: str) -> dict:
@@ -235,16 +268,16 @@ def test_compact_rows_match_sayso_rows_rendered_from_same_scenario(capability, o
     sayso_row = render_example(_named_spec(capability, operation, template))
     set_prompt_format("compact")
     compact_row = render_example(_named_spec(capability, operation, template))
-    assert compact_row["metadata"]["contract"] == "compact_v1"
+    assert compact_row["metadata"]["contract"] == "compact_v2"
     emitted = emit_compact_row(compact_row)
     converted = compact_training_row(sayso_row)
     assert emitted["messages"][1:] == converted["messages"][1:]
     assert emitted["tools"] == converted["tools"]
     assert validate_emitted_row(emitted) is None
     spec = _named_spec(capability, operation, template)
-    area_block = sayso_area_context.render_area_context(area_context_for(spec["home"], spec["utterance"]))
     assert emitted["messages"][0]["content"] == compact_prompt.render_system_prompt(
-        compact_devices(spec["home"]), area_block
+        compact_home(spec["home"]),
+        compact_prompt.current_date_line(datetime(2026, 1, 1, 12, 0)),
     )
 
 

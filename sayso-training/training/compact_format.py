@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import sys
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -15,36 +16,17 @@ from sayso_contract import compact_prompt
 
 from homellm_format import home_from_static_context
 
-AREA_CONTEXT_MARKER = "Area context:"
-_AREA_CONTEXT_PREFIXES = ("satellite_area:", "target_area:", "target_area_source:")
-
-
-def extract_area_context_text(content: str) -> str:
-    lines = content.splitlines()
-    starts = [index for index, line in enumerate(lines) if line.strip() == AREA_CONTEXT_MARKER]
-    if not starts:
-        raise ValueError(
-            "canonical row system message has no 'Area context:' block; compact "
-            "format requires the verbatim four-line area block"
-        )
-    block = lines[starts[-1] : starts[-1] + 4]
-    if len(block) != 4 or any(
-        not line.startswith(prefix) for line, prefix in zip(block[1:], _AREA_CONTEXT_PREFIXES)
-    ):
-        raise ValueError(
-            "canonical row 'Area context:' block is malformed; expected four lines: "
-            "Area context:/satellite_area/target_area/target_area_source"
-        )
-    return "\n".join(block)
-
-
 def compact_training_row(row: dict[str, Any]) -> dict[str, Any]:
     messages = row.get("messages") or []
     content = (messages[0].get("content") or "") if messages else ""
-    devices = home_from_static_context(content)["entities"]
-    area_context_text = extract_area_context_text(content)
+    home = home_from_static_context(content)
     converted = [
-        {**messages[0], "content": compact_prompt.render_system_prompt(devices, area_context_text)}
+        {
+            **messages[0],
+            "content": compact_prompt.render_system_prompt(
+                home, compact_prompt.current_date_line(datetime(2026, 1, 1, 12, 0))
+            ),
+        }
     ]
     tools = row.get("tools") or []
     for message in messages[1:]:

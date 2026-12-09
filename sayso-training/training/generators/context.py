@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import sys
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -55,7 +56,7 @@ DEVICE_CONTROL_TOOL_USAGE_PROMPT = (
 OVERVIEW_EXCLUDED_DOMAINS = frozenset({"calendar", "script"})
 
 PROMPT_FORMATS = ("sayso", "compact")
-COMPACT_CONTRACT = "compact_v1"
+COMPACT_CONTRACT = "compact_v2"
 PRODUCTION_CONTRACT = "production_v3"
 _prompt_format = "sayso"
 
@@ -148,27 +149,40 @@ def prompt_contract() -> str:
     return COMPACT_CONTRACT if _prompt_format == "compact" else PRODUCTION_CONTRACT
 
 
-def compact_devices(home: dict[str, Any]) -> list[dict[str, Any]]:
-    devices = []
-    for entity in [*home.get("entities", []), *(home.get("context_entities") or [])]:
-        if entity["domain"] in OVERVIEW_EXCLUDED_DOMAINS:
+def compact_home(home: dict[str, Any]) -> dict[str, Any]:
+    entities: list[dict[str, Any]] = []
+    for source in home.get("entities", []):
+        if source["domain"] in OVERVIEW_EXCLUDED_DOMAINS:
             continue
-        area = entity.get("area")
-        devices.append(
+        area = source.get("area")
+        names = list(dict.fromkeys([source["name"], *(source.get("aliases") or [])]))
+        entities.append(
             {
-                "name": entity["name"],
-                "aliases": entity.get("aliases") or [],
-                "domain": entity["domain"],
+                "name": source["name"],
+                "domain": source["domain"],
                 "area": area if area and area != "Unassigned" else None,
+                "aliases": names[1:],
             }
         )
-    return devices
+    for source in home.get("context_entities") or []:
+        if source["domain"] in OVERVIEW_EXCLUDED_DOMAINS:
+            continue
+        area = source.get("area")
+        entities.append(
+            {
+                "name": source["name"],
+                "domain": source["domain"],
+                "area": area if area and area != "Unassigned" else None,
+                "aliases": [],
+            }
+        )
+    return {"entities": entities}
 
 
 def compact_system_prompt(home: dict[str, Any], utterance: str = "") -> str:
     return compact_prompt.render_system_prompt(
-        compact_devices(home),
-        _area_context.render_area_context(area_context_for(home, utterance)),
+        compact_home(home),
+        compact_prompt.current_date_line(datetime(2026, 1, 1, 12, 0)),
     )
 
 

@@ -609,8 +609,9 @@ def _static_entities(system_prompt: str) -> tuple[dict[str, Any], ...]:
     return tuple(entities)
 
 
-_COMPACT_DEVICE_LINE = re.compile(r"(.+) \(([^()]+)\)")
-_COMPACT_AREA_PREFIXES = ("satellite_area:", "target_area:", "target_area_source:")
+_COMPACT_DEVICE_LINE = re.compile(r"(\S+) '(.+)' = (.+)")
+_COMPACT_DATE_PREFIX = "The current time and date is "
+_COMPACT_FORBIDDEN = ("also called:", "Area context:", "You are SaySo")
 _NAMESPACED_TOOL_NAMES = tuple(namespaced_tool_name(bare) for bare in HA_TOOL_NAMESPACES)
 _SCRIPT_PARAMETERS = {"type": "object", "properties": {}}
 
@@ -621,24 +622,26 @@ def _compact_entities(system_prompt: str) -> tuple[dict[str, Any], ...]:
         return ()
     entities: list[dict[str, Any]] = []
     area: str | None = None
+    last_entity: str | None = None
     for line in lines[lines.index("Devices:") + 1 :]:
-        if line.startswith("Area context:"):
+        if line.startswith(_COMPACT_DATE_PREFIX) or line == "User instruction:":
             break
-        if line.startswith("## "):
-            area = line[3:]
+        if line.startswith("## Area: "):
+            area = line[len("## Area: ") :]
             continue
-        if not line.startswith("- "):
-            continue
-        device, _, alias_text = line[2:].partition(", also called: ")
-        match = _COMPACT_DEVICE_LINE.fullmatch(device)
+        match = _COMPACT_DEVICE_LINE.fullmatch(line)
         if match is None:
             raise ValueError(f"malformed compact device line: {line!r}")
-        aliases = [alias.strip() for alias in alias_text.split(", ") if alias.strip()]
+        entity_id = match.group(1)
+        if entity_id == last_entity and entities:
+            entities[-1]["names"].append(match.group(2))
+            continue
+        last_entity = entity_id
         entities.append(
             {
-                "names": [match.group(1), *aliases],
-                "domain": match.group(2),
-                "areas": [] if area in (None, "No area") else [area],
+                "names": [match.group(2)],
+                "domain": entity_id.split(".", 1)[0],
+                "areas": [] if area is None else [area],
             }
         )
     return tuple(entities)
@@ -650,14 +653,16 @@ def validate_emitted_row(row: dict[str, Any]) -> str | None:
     messages = row.get("messages") or []
     if not messages or messages[0].get("role") != "system":
         return "compact_system_missing"
-    lines = _system_prompt(row).split("\n")
+    content = _system_prompt(row)
+    lines = content.split("\n")
     if "Devices:" not in lines:
         return "compact_device_list_missing"
-    block = lines[-4:]
-    if block[0] != "Area context:" or any(
-        not line.startswith(prefix) for line, prefix in zip(block[1:], _COMPACT_AREA_PREFIXES)
-    ):
-        return "compact_area_block_missing"
+    if any(marker in content for marker in _COMPACT_FORBIDDEN):
+        return "compact_prompt_forbidden_content"
+    if any(line.startswith("- ") for line in lines):
+        return "compact_prompt_forbidden_content"
+    if lines[-1] != "User instruction:" or not lines[-2].startswith(_COMPACT_DATE_PREFIX):
+        return "compact_prompt_tail_missing"
     tools = row.get("tools") or []
     if any(
         tool["function"]["name"] not in ALLOWED_HASS_TOOLS and tool["function"].get("parameters") != _SCRIPT_PARAMETERS
