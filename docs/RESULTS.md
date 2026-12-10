@@ -182,6 +182,15 @@ Traffic is ~70% single-stream, so the weighted gain is smaller than the PAIR fig
 
 ## Rejected (measured)
 
+### pi-adapted LoRA at runtime (2026-12-09, reverted)
+- Live in prod 2026-12-09 from about 11:45 AM CT, reverted the same day after the repo eval.
+- Adapter harness-hub/Qwen4-35B-A3B-pi-adapted: a PEFT LoRA (rank 32, alpha 64) on attention q/k/v/o of the 10 full-attention layers (3, 7, ..., 39); the MTP layer is not adapted. Its card reports 2-13% fewer output tokens per solved task under pi at every effort, with pass^3 within noise.
+- Converted with llama.cpp convert_lora_to_gguf.py (--base pointing at a directory holding Qwen/Qwen4-35B-A3B config.json and tokenizer files, because the available transformers does not know qwen4_moe) to a 13.8 MB F16 GGUF, and loaded with `--lora` on top of UD-IQ4_XS-d2t-mtp1207; `/lora-adapters` reports scale 1.0.
+- Not merged into the weights: llama-export-lora writes merged tensors as F16, about +250 MB VRAM because these attention weights are Q8_0, while the runtime cost is under 1%.
+- A/B, 2 alternating rounds, mean of round medians, review/gen/edit tok/s: with LoRA 168.7/168.1/232.0 vs without 185.5/169.1/212.8; draft acceptance 0.77 both. Gen is the per-token cost (-0.6%); review and edit move because the adapter writes different text. Greedy output differs from the base on 1 of 3 prompts, all coherent. Tools 6/6 in both rounds and on live prod. VRAM 23038 MiB (+61).
+- Repo eval: 10 ajax-model-router commit tasks under pi on live prod, tasks interleaved adapter vs base (base = per-request LoRA scale 0), effort high: both 10/10. Output tokens adapter 111.7k vs base 123.1k (-9%), wall 2081 vs 1779 s (+17%), tool calls 362 vs 378. One task (312219a: base 25.3k vs adapter 5.9k tokens) drives the token gap; on the other 9 the adapter used about 8% more tokens, and base used fewer tokens on 6 of 10 tasks. Two outage-killed tasks were rerun outside the interleave. Same pattern as the 2026-11-18 Qwen3.8 pi-adapted eval. Verdict: reverted to base.
+- Profile restored from qwen4-35b-a3b.yml.bak-20261209-pre-pi-adapted; the LoRA profile is kept as qwen4-35b-a3b.yml.bak-20261209-pi-adapted-live and the GGUF stays at /nvme/models/qwen4-35b-a3b/pi-adapted/.
+
 ### Host-side knobs and host-gap profile (2026-12-08)
 - Same A/B, old MTP base: `--no-spec-draft-backend-sampling` 163.4/160.0/187.2 (-3%); `GGML_VK_DISABLE_GRAPH_OPTIMIZE=1` 165.9/160.8/186.5 (-1..-3%).
 - Host-gap profile (perf from a CAP_PERFMON sidecar container, symbols from the image libraries): per ~15 ms decode step the main thread spends ~10 ms on CPU, mostly overlapped with the GPU; serial host time is ~2-2.5 ms: MTP graph rebuilds ~0.7 ms (catch-up and draft alternate on the draft context, and graph reuse only matches the previous graph, so MTP graphs are never reused), draft sampling plus syncs ~0.8 ms, target graph rebuilds ~0.25 ms (target reuse is ~97% single-stream), input setup ~0.35 ms.
