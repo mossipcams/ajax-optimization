@@ -1,6 +1,6 @@
 # Results
 
-All numbers: RX 7900 XTX. Prod (since 2026-12-04) is Qwen4-35B-A3B unsloth UD-IQ4_XS-d2t-mtp1207 (official Qwen4 MTP update) on llama.cpp Vulkan, 2 slots sharing 196608 unified KV (q8_0), n-gram/Engram table in host RAM. The prod right before the switch was Qwen3.8-27B-pi on llama.cpp Vulkan (2 slots, unified 163840 context, q8_0 KV); prod 2026-12-02 to about 2026-12-03 was Inkling-2-Mini pi-adapted on the Nib engine (v0.4.1 + patches 0011-0016), DFlash 2 drafter, 1 slot x 163840, q8_0 KV, sparse global attention 224 pages, ubatch 1024, before Qwen3.8-27B-pi returned.
+All numbers: RX 7900 XTX. Prod (since 2026-12-04) is Qwen4-35B-A3B unsloth UD-IQ4_XS-d2t-mtp1207 (official Qwen4 MTP update) on llama.cpp Vulkan, 4 slots sharing 262144 unified KV (q4_0, since 2026-12-10), n-gram/Engram table in host RAM. The prod right before the switch was Qwen3.8-27B-pi on llama.cpp Vulkan (2 slots, unified 163840 context, q8_0 KV); prod 2026-12-02 to about 2026-12-03 was Inkling-2-Mini pi-adapted on the Nib engine (v0.4.1 + patches 0011-0016), DFlash 2 drafter, 1 slot x 163840, q8_0 KV, sparse global attention 224 pages, ubatch 1024, before Qwen3.8-27B-pi returned.
 Entries dated 2026-11-12 and earlier are the llama.cpp stack: prod was Swift-1.5 Qwen3.8-27B Q4_K_M, MTP n=3 + ngram-mod, 1 slot x 163840, q8_0 KV.
 Rows from 2026-10-20 to 2026-11-11 used 2 slots x 81920. Rows dated 2026-09-30 and earlier were measured on the older UD-Q4_K_M, 4-slot, 128k unified layout.
 "SOLO" = one stream at ~30k depth, "PAIR" = two concurrent streams at ~30k each (combined tok/s).
@@ -40,6 +40,21 @@ llm VM, RX 7900 XTX. v19 350M final checkpoint, batch 4 x 1024 random tokens, bf
 - The llm VM trainer venv now runs the 10.2 stack (smoke passed). Rollback is the 7.2 backup above.
 
 ## Deployed
+
+### 4 slots x 64K with q4_0 KV (2026-12-10)
+
+Live in prod since 2026-12-10 about 5:20 PM CT, at the user's request for 4 slots x 64K for concurrent subagents.
+
+Agent workload A/B (agentsim: ~27K-token context, 4 turns of up to 800 tokens, ~1K tokens of tool text per turn; medians of alternating rounds):
+
+- 4 x 64K with q8_0 KV spilled to GTT: peak VRAM 24551 MiB, GTT 2.7 GB; 4 agents 202 s.
+- V-only q4_0 still spilled: GTT 2.7 GB, 4 agents 174-504 s.
+- K and V (and draft K/V) q4_0 fit: peak VRAM 23424 MiB, GTT 1.1 GB; 1 agent 40 s, 4 agents 158 s, tools 6/6. Deployed.
+- Previous prod (2 slots, 196608, q8_0) on the same workload: 1 agent 36 s, 4 agents 130 s, but agents 3 and 4 queue (first-token waits up to 71 s).
+
+Cost: about 10% slower for one agent, and the quality effect of q4_0 KV was not measured.
+Live check: total_slots 4, n_ctx 262144, tools 6/6. VRAM 23271 MiB at load.
+Rollback: profile backup `qwen4-35b-a3b.yml.bak-20261210-pre-4slot`.
 
 ### Official Qwen4 MTP update (2026-12-08)
 Live in prod since 2026-12-08 2:40 PM CT. Qwen published updated MTP weights; unsloth/Qwen4-35B-A3B-GGUF replaced only the blk.40 MTP tensors in shard 1 on 2026-12-07 (discussion 66; their B200 bench: draft acceptance 0.87/0.49/0.16 -> 0.85/0.68/0.54, mean accepted length 2.51 -> 3.07).
@@ -181,6 +196,14 @@ Traffic is ~70% single-stream, so the weighted gain is smaller than the PAIR fig
 - FA2: scalar path forced for small GQA row counts, split-k tuned (12-22% on RDNA3).
 
 ## Rejected (measured)
+
+### Strata 0.2.29 Qwen4 Compact, 4 x 64K (2026-12-10)
+
+- Strata terminal 0.2.29, engine strata-q4-lite 0.1.76 hip-rx7900, Compact pack (2.13 bits per expert weight; the pack card gives 89.3% top-1 agreement) with MTP, `--parallel 4 --kv int8`, STRATA_BATCH_QSA_STREAM_OPT=1 (STRATA_FORK_ROUTER_ROWS from issue 8656 is a fork patch, not upstream).
+- Only Compact keeps all experts in VRAM at 4 x 64K on 24 GB (Balanced about 25.7 GiB); Qwen4 --parallel is offered only for the .strata packs, never the Unsloth GGUF builds.
+- Short-prompt bench vs llama.cpp 2 slots: 1/2/4 sessions total 131/141/208 vs 140/191/192 tok/s.
+- Agent workload (same as the 4-slot entry above): 1 agent 77 s, 4 agents 278 s, because the engine re-reads the whole conversation every turn (later-turn first token about 14 s; the standalone Qwen4 engine ignores --conversation-cache-mib).
+- All 10240 experts in VRAM, peak 17.3 GB, no spill. Not deployed; files kept under /srv/llm/nvme/strata.
 
 ### pi-adapted LoRA at runtime (2026-12-09, reverted)
 - Live in prod 2026-12-09 from about 11:45 AM CT, reverted the same day after the repo eval.
