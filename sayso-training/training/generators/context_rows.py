@@ -4,12 +4,13 @@ from collections import Counter
 from itertools import combinations
 
 import random
+import zlib
 from typing import Any
 
 from generators.capability_registry import CAPABILITIES
 from generators.config import GeneratorConfig
 from generators.deduplication import DuplicateTracker, pair_hash
-from generators.homes import generate_home
+from generators.homes import _AREAS, _ENTITY_TEMPLATES, generate_home
 from generators.labels import render_example
 from generators.rendering import ha_brightness_pct
 from generators.tools import build_turn_off, build_turn_on
@@ -796,4 +797,133 @@ def _conditional_row(
     user_texts = [turn["utterance"] for turn in spec["conditional"]["history"]] + [spec["utterance"]]
     return _finish_context_row(
         spec, config, excluded=excluded, dup_tracker=dup_tracker, user_texts=user_texts, gate=_spec_gate,
+    )
+
+
+ABSENT_DEVICE_NEAR_MISS_SHARE = 0.75
+_ABSENT_DEVICE_CAPABILITIES = ("lights", "fans", "switches", "media_players")
+_ABSENT_DEVICE_ON_OFF = (
+    "turn {state} the {name}",
+    "switch {state} the {name}",
+    "could you turn {state} the {name}?",
+    "turn the {name} {state}",
+    "power {state} the {name}",
+)
+_ABSENT_DEVICE_SETTINGS: dict[str, tuple[str, tuple[str, ...]]] = {
+    "lights": ("set_brightness", (
+        "set the {name} brightness to {level} percent",
+        "dim the {name} to {level} percent",
+    )),
+    "fans": ("set_speed", (
+        "set the {name} speed to {level} percent",
+        "set the {name} fan speed to {level} percent",
+    )),
+    "media_players": ("volume_set", (
+        "set the {name} volume to {level}",
+        "make the {name} volume {level}",
+    )),
+}
+_ABSENT_DEVICE_LEVELS = (10, 20, 30, 40, 50, 60, 70, 80)
+
+
+def is_absent_device_slot(slot: dict[str, Any], config: GeneratorConfig) -> bool:
+    if not config.absent_device_rate or slot.get("family") != "absence":
+        return False
+    rng = random.Random(zlib.crc32(f"absent-device:{slot['index']}:{config.seed}".encode()))
+    return rng.random() < config.absent_device_rate
+
+
+def _absent_device_target(home: dict[str, Any], rng: random.Random) -> tuple[str, str, str, bool] | None:
+    entities = home["entities"]
+    taken = {
+        name.casefold()
+        for entity in entities
+        for name in [entity["name"], *entity.get("aliases", [])]
+    }
+    used_areas = {entity.get("area") for entity in entities}
+    present = {entity["capability"] for entity in entities}
+    present_caps = [cap for cap in _ABSENT_DEVICE_CAPABILITIES if cap in present]
+    missing_caps = [cap for cap in _ABSENT_DEVICE_CAPABILITIES if cap not in present]
+    if present_caps and (not missing_caps or rng.random() < ABSENT_DEVICE_NEAR_MISS_SHARE):
+        capability = rng.choice(present_caps)
+    else:
+        capability = rng.choice(missing_caps)
+    areas = [area for area in _AREAS if area not in used_areas]
+    noun = _ENTITY_TEMPLATES[capability][0]
+    for _ in range(8):
+        area = rng.choice(areas)
+        name = f"{area} {noun}"
+        if name.casefold() not in taken:
+            return name, area, capability, capability in present
+    return None
+
+
+def _absent_device_utterance(
+    name: str, capability: str, rng: random.Random
+) -> tuple[str, str]:
+    settings = _ABSENT_DEVICE_SETTINGS.get(capability)
+    if settings and rng.random() < 0.5:
+        operation, templates = settings
+        level = rng.choice(_ABSENT_DEVICE_LEVELS)
+        return operation, rng.choice(templates).format(name=name, level=level)
+    state = rng.choice(("on", "off"))
+    return f"turn_{state}", rng.choice(_ABSENT_DEVICE_ON_OFF).format(name=name, state=state)
+
+
+def absent_device_row(
+    slot: dict[str, Any],
+    config: GeneratorConfig,
+    rng: random.Random,
+    *,
+    attempt: int,
+    excluded: set[str],
+    dup_tracker: DuplicateTracker,
+    casing_counts: dict[str, Counter[str]] | None,
+) -> tuple[dict[str, Any] | None, str | None]:
+    home = generate_home(
+        slot["index"] + attempt * 10000,
+        slot["home_size"],
+        rng,
+        bare_name_rate=config.bare_name_rate,
+        real_shape_rate=config.real_shape_rate,
+        lamp_alias_lamps_only=config.lamp_alias_lamps_only,
+    )
+    target = _absent_device_target(home, rng)
+    if target is None:
+        return None, "absent_device_name_taken"
+    name, area, capability, near_miss = target
+    operation, utterance = _absent_device_utterance(name, capability, rng)
+    semantic_id = f"absent_device_{slot['index']}"
+    spec = {
+        "candidate_id": semantic_id,
+        "seed": config.seed,
+        "category": "absence",
+        "subcategory": "device_not_exposed",
+        "home": home,
+        "expected": {
+            "kind": "no_action",
+            "response": "device_not_exposed",
+            "calls": [],
+            "unavailable": {"name": name, "area": area, "near_miss": near_miss},
+        },
+        "target_names": [name],
+        "spoken_targets": {},
+        "excluded_names": [],
+        "exclusion_scope": None,
+        "contrastive_group": None,
+        "phrasing_seed": None,
+        "request_hint": "",
+        "stt_corruption": None,
+        "utterance": utterance,
+        "capability": capability,
+        "operation": operation,
+        "tier": CAPABILITIES[capability].tier,
+        "semantic_id": semantic_id,
+        "family": "absence",
+        "removed_tools": [],
+        "full_tool_catalog": True,
+    }
+    spec["utterance"] = _casing_only_text(utterance, rng, upper=_balanced_upper(casing_counts, spec))
+    return _finish_context_row(
+        spec, config, excluded=excluded, dup_tracker=dup_tracker, user_texts=[spec["utterance"]], gate=_spec_gate,
     )

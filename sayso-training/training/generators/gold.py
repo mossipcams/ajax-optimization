@@ -87,7 +87,7 @@ def gold_matches_family(expected: dict[str, Any], family: str) -> bool:
     if family == "junk":
         return kind == "no_action" and response in ("clarify", "not_understood")
     if family == "absence":
-        return kind == "no_action" and response in ("area_unavailable", "device_absent", "refuse")
+        return kind == "no_action" and response in ("area_unavailable", "device_absent", "refuse", "device_not_exposed")
     if family == "unavailable":
         return (
             kind == "no_action"

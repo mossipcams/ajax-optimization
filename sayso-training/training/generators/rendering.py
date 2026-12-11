@@ -140,6 +140,8 @@ def _final_text(spec: dict[str, Any]) -> str:
     if expected.get("subfamily") == "unexposed_domain":
         name = expected["unavailable"]["name"]
         return f"I can't control {name}. It is only available as context."
+    if expected.get("response") == "device_not_exposed":
+        return "I can't find that device. It may not be exposed to me."
     if expected.get("response") == "device_absent":
         unavailable = expected.get("unavailable") or {}
         area = unavailable.get("area", "this area")
