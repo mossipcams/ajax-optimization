@@ -283,7 +283,6 @@ _TIMER_PAIR_RATE = 0.2
 
 
 def _is_timer_pair(index: int, seed: int) -> bool:
-    # Own RNG so choosing a timer pair leaves the existing multi_action draws untouched.
     pair_rng = random.Random(zlib.crc32(f"timer-pair:{index}:{seed}".encode()))
     return pair_rng.random() < _TIMER_PAIR_RATE
 
@@ -434,6 +433,7 @@ def build_scenario(
     request_intent: dict[str, Any] | None = None,
     family: str | None = None,
     bare_name_rate: float = 0.0,
+    real_shape_rate: float = 0.0,
     switch_spoken_as_light_rate: float = 0.0,
 ) -> dict[str, Any]:
     rng = random.Random(
@@ -445,7 +445,7 @@ def build_scenario(
     )
     generated_home = home is None
     if home is None:
-        home = generate_home(index, home_size, rng, bare_name_rate=bare_name_rate)
+        home = generate_home(index, home_size, rng, bare_name_rate=bare_name_rate, real_shape_rate=real_shape_rate)
     if family == "datetime":
         scenario: dict[str, Any] = {
             "scenario_index": index,

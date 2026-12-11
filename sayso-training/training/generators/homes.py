@@ -34,6 +34,16 @@ _AREAS = (
     "Gazebo", "Pool Deck", "Side Yard", "Rooftop", "Pergola", "Lanai", "Fire Pit", "Back Porch",
     "Vegetable Patch",
 )
+_REAL_SHAPE_ROOMS = (
+    "Bedroom", "Guest Room", "Master Bathroom", "Guest Bathroom", "Front Porch", "Lounge",
+    "Media Room",
+)
+_REAL_SHAPE_SWITCH_NAMES = (
+    "Coffee Maker", "Space Heater", "Christmas Tree", "Fish Tank",
+)
+_REAL_SHAPE_MODEL_NAMES = (
+    "LG webOS TV", "Samsung Q80 55 TV", "Hue color lamp 3", "Hue white lamp 1",
+)
 _ROLES = {
     "lights": (
         "Ceiling Light", "Wall Light", "Lamp", "Ceiling Lights", "Spotlights", "Pendant Light",
@@ -286,8 +296,9 @@ _OUTDOOR_AREAS = (
 )
 _DEVICE_AREAS = {
     "media_players": (
-        "Living Room", "Family Room", "Den", "Lounge", "Master Bedroom", "Guest Bedroom",
-        "Kids Room", "Media Room", "Home Theater", "Basement", "Games Room", "Bonus Room",
+        "Living Room", "Family Room", "Den", "Lounge", "Master Bedroom", "Bedroom",
+        "Guest Bedroom", "Kids Room", "Media Room", "Home Theater", "Basement", "Games Room",
+        "Bonus Room",
         "Teen Room", "Guest House", "Pool House",
     ),
     "climate": (
@@ -310,8 +321,6 @@ _DEVICE_AREAS = {
 }
 
 
-# Holdout-only vocabulary. Never used by default generation; holdout homes draw
-# exclusively from these, which keeps them disjoint from every training pool.
 _HOLDOUT_INDOOR_AREAS = (
     "Conservatory", "Snug", "Boot Room", "Loft", "Wine Cellar",
     "Gallery", "Ballroom", "Cinema Room", "Vestibule", "Potting Shed",
@@ -639,8 +648,6 @@ def apply_suffix_aliases(entities: list[dict[str, Any]], rng: random.Random) -> 
 
 FRESH_WORD_RATE = 0.10
 FLOOR_THERMOSTAT_RATE = 0.25
-# Descriptor words the generator never used before. fresh_words() drops any that appear in eval
-# cases or eval homes without also being generator vocabulary, so a fresh name cannot leak eval text.
 _FRESH_WORD_POOL = (
     "Alder", "Amber", "Aspen", "Atlas", "Aurora", "Basil", "Birch", "Bramble", "Briar", "Cairn",
     "Cedar", "Cerulean", "Chalk", "Cinder", "Citrine", "Clover", "Cobalt", "Comet", "Coral",
@@ -693,7 +700,6 @@ def fresh_words() -> tuple[str, ...]:
 
 
 def fresh_word_name(name: str, area: str, rng: random.Random, taken: set[str]) -> str:
-    # The device noun (final word) and the area prefix are never replaced; only a descriptor is.
     if rng.random() >= FRESH_WORD_RATE:
         return name
     words = name.split()
@@ -737,7 +743,6 @@ _MEDIA_PROFILES: tuple[tuple[tuple[str, ...], str, tuple[str, ...]], ...] = (
     (
         ("satellite", "voice pe", "voice assistant", "home assistant voice"),
         "speaker",
-        # No absolute "volume": a satellite is only adjusted relative to its current level.
         ("on", "off", "play", "pause", "volume_step", "mute"),
     ),
     (
@@ -829,8 +834,6 @@ def _eval_cases_module() -> Any:
 
 @lru_cache(maxsize=1)
 def _eval_entity_names() -> frozenset[str]:
-    # Every eval case's household, every tag, names and aliases: a synthetic name equal to any of
-    # these makes the command that names it fail the generation-time eval-overlap check.
     cases = _eval_cases_module()
     if cases is None:
         return frozenset()
@@ -848,7 +851,6 @@ def _nickname_names() -> frozenset[str]:
 
 
 def _reserved_names() -> frozenset[str]:
-    # Names no generated entity may take: eval-overlap names and nickname aliases.
     return _eval_entity_names() | _nickname_names()
 
 
@@ -1142,6 +1144,19 @@ def _collision_aliases(name: str, area: str, noun: str) -> list[str]:
     return [noun]
 
 
+def _real_shape_rename(entity: dict[str, Any], new_name: str, area_alias: str | None = None) -> None:
+    old_name = entity["name"]
+    entity["name"] = new_name
+    entity["entity_id"] = f"{entity['domain']}.{_slug(new_name)}"
+    aliases = [new_name]
+    if area_alias:
+        aliases.append(area_alias)
+    aliases.extend(
+        alias for alias in entity.get("aliases", []) if alias.casefold() != old_name.casefold()
+    )
+    entity["aliases"] = list(dict.fromkeys(aliases))
+
+
 def generate_home(
     index: int,
     size: int,
@@ -1149,6 +1164,7 @@ def generate_home(
     *,
     sayso_entity_area: str | None = None,
     bare_name_rate: float = 0.0,
+    real_shape_rate: float = 0.0,
     holdout: bool | None = None,
 ) -> dict[str, Any]:
     holdout = _holdout_mode(holdout)
@@ -1158,6 +1174,13 @@ def generate_home(
         rooms = list(_HOLDOUT_AREAS)
     else:
         rooms = ["Kitchen", "Living Room", "Master Bedroom", "Bathroom", "Hallway", "Entryway", "Garage"]
+        if real_shape_rate > 0:
+            if rng.random() < real_shape_rate:
+                rooms[rooms.index("Master Bedroom")] = "Bedroom"
+            if rng.random() < real_shape_rate:
+                extra_rooms = [room for room in _REAL_SHAPE_ROOMS if room not in rooms]
+                if extra_rooms:
+                    rooms.append(rng.choice(extra_rooms))
         extras = [area for area in _AREAS if area not in rooms]
         rooms += rng.sample(extras, min(5, max(1, size // 8)))
     floors = {area: ("Basement" if area == "Basement" else
@@ -1166,7 +1189,6 @@ def generate_home(
     owners = tuple(rng.sample(_HOLDOUT_OWNERS if holdout else _OWNERS, 2))
     nickname_rng = random.Random(f"nicknames:{index}:{size}")
     used_nicknames: set[str] = set()
-    # Separate seeded streams, so the main rng sequence (and every other field) is unchanged.
     fresh_rng = random.Random(f"fresh-words:{index}:{size}")
     floor_rng = random.Random(f"floor-thermostat:{index}:{size}")
     for slot, capability in enumerate(capabilities):
@@ -1244,12 +1266,89 @@ def generate_home(
                 )
             )
 
+    if real_shape_rate > 0 and not holdout:
+        if rng.random() < real_shape_rate:
+            bases = [entity for entity in entities if entity["capability"] in {"lights", "switches", "covers"}]
+            if bases:
+                base = rng.choice(bases)
+                base_name = base["name"]
+                base_area = base["area"]
+                base_noun = _ENTITY_TEMPLATES[base["capability"]][0].lower()
+                sibling_name = f"{base_name} 2"
+                if (
+                    _slug(sibling_name) not in taken
+                    and sibling_name.casefold() not in _reserved_names()
+                    and sibling_name.casefold() not in _eval_entity_names()
+                ):
+                    taken.add(_slug(sibling_name))
+                    sibling_aliases = [sibling_name]
+                    if sibling_name.casefold().startswith(base_area.casefold()):
+                        sibling_aliases.append(f"{base_area} {base_noun}")
+                    entities.append(
+                        make_entity(
+                            name=sibling_name,
+                            capability=base["capability"],
+                            area=base_area,
+                            floor=base["floor"],
+                            rng=rng,
+                            aliases=sibling_aliases,
+                        )
+                    )
+                    renamed = f"{base_name} 1"
+                    if (
+                        _slug(renamed) not in taken
+                        and renamed.casefold() not in _reserved_names()
+                        and renamed.casefold() not in _eval_entity_names()
+                    ):
+                        taken.add(_slug(renamed))
+                        _real_shape_rename(base, renamed, f"{base_area} {base_noun}")
+        if rng.random() < real_shape_rate:
+            switches = [entity for entity in entities if entity["capability"] == "switches"]
+            if switches:
+                switch = rng.choice(switches)
+                switch_area = switch["area"]
+                new_name = rng.choice(
+                    list(_REAL_SHAPE_SWITCH_NAMES) + [f"{switch_area} Switch"]
+                )
+                if (
+                    _slug(new_name) not in taken
+                    and new_name.casefold() not in _reserved_names()
+                    and new_name.casefold() not in _eval_entity_names()
+                ):
+                    taken.add(_slug(new_name))
+                    _real_shape_rename(switch, new_name)
+        if rng.random() < real_shape_rate:
+            models = [
+                entity for entity in entities
+                if entity["capability"] in {"lights", "media_players"}
+            ]
+            if models:
+                canonical = {entity["name"].casefold() for entity in entities}
+                reserved = _reserved_names()
+                eval_names = _eval_entity_names()
+                rng.shuffle(models)
+                for model in models:
+                    model_area = model["area"]
+                    model_noun = _ENTITY_TEMPLATES[model["capability"]][0].lower()
+                    area_alias = f"{model_area} {model_noun}".casefold()
+                    if area_alias in canonical or area_alias in reserved or area_alias in eval_names:
+                        continue
+                    new_name = rng.choice(_REAL_SHAPE_MODEL_NAMES)
+                    if (
+                        _slug(new_name) in taken
+                        or new_name.casefold() in reserved
+                        or new_name.casefold() in eval_names
+                    ):
+                        continue
+                    taken.add(_slug(new_name))
+                    _real_shape_rename(model, new_name, f"{model_area} {model_noun}")
+                    break
+
     apply_suffix_aliases(entities, random.Random(f"suffix-listing:{index}:{size}"))
     remove_canonical_alias_collisions(entities, avoid_eval_names=True)
     area = sayso_entity_area or entities[index % len(entities)]["area"]
     satellite_rng = random.Random(zlib.crc32(f"satellite:{index}:{size}".encode()))
     outdoor = _HOLDOUT_OUTDOOR_AREAS if holdout else _OUTDOOR_AREAS
-    # Satellites are indoor speakers. The draw is taken either way so the RNG stream is unchanged.
     if satellite_rng.random() < SATELLITE_RATE and area not in outdoor:
         hex_suffix = f"{satellite_rng.randrange(0x10000):04x}"
         candidates = [
@@ -1293,8 +1392,6 @@ def generate_home(
 def remove_canonical_alias_collisions(
     entities: list[dict[str, Any]], *, avoid_eval_names: bool = False
 ) -> None:
-    # Eval-name avoidance is for synthetic generation only. Real homes reach this function too, and
-    # their fixture names (e.g. 'TV') are eval names that must survive unchanged.
     canonical = {entity["name"].casefold() for entity in entities}
     eval_names = _eval_entity_names() if avoid_eval_names else frozenset()
     for entity in entities:

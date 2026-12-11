@@ -67,7 +67,6 @@ _TIMER_CONTEXT_LOWER = ("no, add five not ten", "no, add five minutes instead of
 
 
 def _casing_only_text(text: str, rng: random.Random, *, upper: bool | None) -> str:
-    """Casing only: finalize_training_utterance wraps text in "could you"/"please", which garbles "no, ..." corrections and "the other one too"."""
     drawn = rng.random() >= 0.5 if upper is None else upper
     return text[:1].upper() + text[1:] if drawn else text.lower()
 
@@ -178,6 +177,7 @@ def _timer_context_row(
         slot["home_size"],
         rng,
         bare_name_rate=config.bare_name_rate,
+        real_shape_rate=config.real_shape_rate,
     )
     call = plan["call"]
     spec = {
@@ -210,7 +210,6 @@ def _timer_context_row(
         turns[0]["utterance"], rng, upper=_balanced_upper(casing_counts, spec)
     )
     if plan["utterance"].casefold().startswith("no,"):
-        # A correction only reads naturally as "no, ..." so it must not get a politeness wrapper in front of "no,".
         spec["utterance"] = _casing_only_text(plan["utterance"], rng, upper=_balanced_upper(casing_counts, spec))
     else:
         spec["utterance"] = finalize_training_utterance(plan["utterance"], rng)
@@ -270,7 +269,6 @@ def _relative_brightness_plan(variant: str, name: str, rng: random.Random) -> di
             "call": read_call,
             "operation": "query_state",
         }
-    # The label is computed from the brightness_pct the model reads back, as HA formats it.
     percent = ha_brightness_pct(raw)
     target = min(100, max(0, percent + delta))
     return {
@@ -287,13 +285,6 @@ _LEVEL_ARGUMENTS = frozenset({"brightness", "volume_level"})
 
 
 def _spec_gate(spec: dict[str, Any]) -> str | None:
-    """Run the spec and utterance checks that can see the label.
-
-    `validate_utterance` wants every numeric call argument spelled in the utterance, but the
-    target level is derived from history, and it wants status labels to be query-shaped,
-    which "turn X up 20 percent" is not. Both checks run on a proxy: level arguments are dropped
-    from the calls and status rows are probed with a query. `validate_spec` still sees the real spec.
-    """
     reason = validate_spec(spec)
     if reason:
         return reason
@@ -321,6 +312,7 @@ def _relative_brightness_row(
         slot["home_size"],
         rng,
         bare_name_rate=config.bare_name_rate,
+        real_shape_rate=config.real_shape_rate,
     )
     lights = [entity for entity in home["entities"] if entity["capability"] == "lights"]
     if not lights:
@@ -416,7 +408,6 @@ _CONVERSATION_CONTEXT_CORRECT = ("no, I meant the {name}", "no, I meant {name}")
 def _conversation_context_targets(
     variant: str, entities: list[dict[str, Any]], rng: random.Random
 ) -> tuple[dict[str, Any], dict[str, Any]] | None:
-    """Return (device the history acts on, device the trained turn acts on)."""
     if variant == "previous_turn_reference":
         if not entities:
             return None
@@ -424,7 +415,6 @@ def _conversation_context_targets(
         return entity, entity
     pairs = list(combinations(entities, 2))
     if variant == "other_one":
-        # "the other one" only names a device when the area holds exactly two candidates; with three or more it is ambiguous.
         area_counts = Counter(entity["area"] for entity in entities)
         pairs = [
             (first, second) for first, second in pairs
@@ -439,7 +429,6 @@ def _conversation_context_targets(
 def _conversation_context_plan(variant: str, history_entity: dict[str, Any], target: dict[str, Any], rng: random.Random) -> dict[str, Any]:
     operation = rng.choice(tuple(_CONVERSATION_CONTEXT_TOOLS))
     if variant == "previous_turn_reference":
-        # The pronoun should read as a reversal of the last action: "turn it off" after "turn on", "switch it back on" after "turn off".
         history_operation = "turn_off" if operation == "turn_on" else "turn_on"
         utterance = rng.choice(_CONVERSATION_CONTEXT_PRONOUN[operation])
     elif variant == "other_one":
@@ -481,6 +470,7 @@ def _conversation_context_row(
         slot["home_size"],
         rng,
         bare_name_rate=config.bare_name_rate,
+        real_shape_rate=config.real_shape_rate,
     )
     entities = [entity for entity in home["entities"] if entity["capability"] == slot["capability"]]
     targets = _conversation_context_targets(slot["operation"], entities, rng)
@@ -562,7 +552,6 @@ _RESTORE_DOMAINS = {"lights": "light", "media_players": "media_player"}
 
 
 def _restore_plan(capability: str, operation: str, name: str, rng: random.Random) -> dict[str, Any]:
-    """Read the level, change it, then the trained turn returns to the level that was read."""
     if operation == "set_brightness":
         raw = rng.randrange(26, 256)
         attributes = {"brightness": str(raw)}
@@ -645,6 +634,7 @@ def _restore_row(
         slot["home_size"],
         rng,
         bare_name_rate=config.bare_name_rate,
+        real_shape_rate=config.real_shape_rate,
     )
     capability, operation = slot["capability"], slot["operation"]
     candidates = [entity for entity in home["entities"] if entity["capability"] == capability]
@@ -665,8 +655,6 @@ def _restore_row(
         "subcategory": call["name"],
         "home": home,
         "expected": {"kind": "action", "calls": [call]},
-        # The trained turn only names the device sometimes ("put it back" does not), so the
-        # target is only checked when the utterance itself carries it.
         "target_names": [name] if name.casefold() in plan["utterance"].casefold() else [],
         "spoken_targets": {},
         "excluded_names": [],
@@ -686,7 +674,6 @@ def _restore_row(
         "restore": {"history": plan["history"], "earlier": plan["earlier"]},
     }
     read, change = spec["restore"]["history"]
-    # "what brightness is X at" would read as "could you what brightness is X at" under finalize_training_utterance.
     read["utterance"] = _casing_only_text(read["utterance"], rng, upper=_balanced_upper(casing_counts, spec))
     change["utterance"] = finalize_training_utterance(change["utterance"], rng, upper=_balanced_upper(casing_counts, spec))
     spec["utterance"] = finalize_training_utterance(plan["utterance"], rng)
@@ -706,7 +693,6 @@ _CONDITIONAL_READ = ("is {name} on", "is {name} currently on", "check whether {n
 def _conditional_plan(variant: str, entity: dict[str, Any], rng: random.Random) -> dict[str, Any]:
     condition = rng.choice(("on", "off"))
     name = entity["name"]
-    # The action that runs when the condition holds is the opposite of the condition.
     action = "turn_off" if condition == "on" else "turn_on"
     if variant == "condition_holds":
         state = condition
@@ -746,6 +732,7 @@ def _conditional_row(
         slot["home_size"],
         rng,
         bare_name_rate=config.bare_name_rate,
+        real_shape_rate=config.real_shape_rate,
     )
     capability = slot["capability"]
     candidates = [entity for entity in home["entities"] if entity["capability"] == capability]
@@ -764,7 +751,6 @@ def _conditional_row(
         trained_call = plan["action_call"]
         operation = plan["action"]
     else:
-        # No eval response type covers "already in that state", so this branch is trained but not scored.
         expected = {"kind": "no_action", "response": "already_in_state", "calls": []}
         trained_call = plan["action_call"]
         operation = plan["action"]
@@ -801,7 +787,6 @@ def _conditional_row(
     }
     for turn in spec["conditional"]["history"]:
         turn["utterance"] = _casing_only_text(turn["utterance"], rng, upper=_balanced_upper(casing_counts, spec))
-    # "if ..." and "is ... on" would read as "could you if ..." under finalize_training_utterance.
     spec["utterance"] = _casing_only_text(plan["utterance"], rng, upper=_balanced_upper(casing_counts, spec))
     user_texts = [turn["utterance"] for turn in spec["conditional"]["history"]] + [spec["utterance"]]
     return _finish_context_row(

@@ -55,6 +55,7 @@ class GeneratorConfig:
     grounding_rate: float = 0.0
     discrimination_rate: float = 0.0
     bare_name_rate: float = 0.0
+    real_shape_rate: float = 0.0
     switch_spoken_as_light_rate: float = 0.0
     area_distribution_path: Path | None = None
     min_positive_per_operation: int = 1
@@ -87,6 +88,7 @@ class GeneratorConfig:
             "grounding_rate",
             "discrimination_rate",
             "bare_name_rate",
+            "real_shape_rate",
             "switch_spoken_as_light_rate",
             "stt_log_rate",
             "min_behavior_share",
@@ -217,6 +219,7 @@ class GeneratorConfig:
             grounding_rate=float(raw.get("grounding", {}).get("rate", 0.0)),
             discrimination_rate=float(raw.get("discrimination", {}).get("rate", 0.0)),
             bare_name_rate=float(gen.get("bare_name_rate", 0.0)),
+            real_shape_rate=float(gen.get("real_shape_rate", 0.0)),
             switch_spoken_as_light_rate=float(raw.get("switch_spoken_as_light", {}).get("rate", 0.0)),
             area_distribution_path=area_distribution_path,
             recipe_count=int(raw.get("count", 0)),
@@ -260,6 +263,7 @@ class GeneratorConfig:
             "grounding_rate": self.grounding_rate,
             "discrimination_rate": self.discrimination_rate,
             "bare_name_rate": self.bare_name_rate,
+            "real_shape_rate": self.real_shape_rate,
             "switch_spoken_as_light_rate": self.switch_spoken_as_light_rate,
             "area_distribution_path": str(self.area_distribution_path)
             if self.area_distribution_path
