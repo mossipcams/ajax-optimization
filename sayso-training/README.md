@@ -195,6 +195,55 @@ Pipeline evals use the generation config's `prompt_format` for the candidate and
 `prompt_format` (default `sayso`) for the champion. `training_paths.configure()` registers the SaySo
 integration modules without Home Assistant.
 
+## Generator analysis tools
+
+Run from `sayso-training/`. `check_reference_balance.py` and `blind_label_check.py` run under plain `python3 -I`. `build_intents_dev.py` and `build_wording_pile.py` import the generator: activate `training/.venv` and set `PYTHONPATH` from `training_paths.py`.
+
+Reference balance per capability, or per tool with `--by tool`. The three gate flags exit 1 when a cell is below its threshold; none has a default, so a run without them only prints the table:
+
+```bash
+python3 -I training/scripts/check_reference_balance.py <corpus>.jsonl --by tool --json <out>.json
+python3 -I training/scripts/check_reference_balance.py <corpus>.jsonl --min-nonverbatim-share 0.5 --min-act-share 0.5 --min-cell-rows 20 --min-key-nonverbatim-share 0.2
+```
+
+`--min-act-share` applies only to cells with at least `--min-cell-rows` rows.
+
+Intents dev set. It is built from the OHF-Voice/intents `tests/en` cases (CC-BY-4.0) and is written to `--out`; it is not copied into the repository. The generator already uses the same project's sentence templates as seed wording (`generators/ohf.py`), so this set measures Home Assistant's own grammar with unseen device names, not unseen wording:
+
+```bash
+PYTHONPATH=$(python training_paths.py) python training/scripts/build_intents_dev.py --intents <intents-checkout> --out <out-dir>
+```
+
+The intents dev set must be scored by whether the same devices and values are affected, because Home Assistant's labels and SaySo's differ in optional arguments.
+
+Blind label check. It sends rendered prompts of sampled corpus rows to a teacher model and reports agreement with the gold labels:
+
+```bash
+python3 -I training/scripts/blind_label_check.py <corpus>.jsonl --endpoint <base-url> --model <teacher> --api-key-env <ENV_VAR> --sample 200 --out <out>.jsonl
+```
+
+The blind label check's target and exact agreement rates are sensitive to the same differences, and its act-versus-text rate is the dependable number.
+
+Real-shape recipe. The recipe key `real_shape_rate` (default `0.0`, off; default output is unchanged) makes device lists look like real homes: an area named Bedroom, names ending in ` 2`, appliance-named switches, and model-style names. It changes device lists only. It does not reach the `grounding.py` or `shared_alias.py` homes. Area-less entities and duplicate names are not added. The variant `training/configs/generation/full_sft_v18_compact_real_shape.yaml` is the compact v18 recipe with `real_shape_rate: 0.5`:
+
+```bash
+./sayso generate --config training/configs/generation/full_sft_v18_compact_real_shape.yaml
+```
+
+Value templates. `write --values` writes `{value}` templates for the six value operations (`--ops` selects among them). Value templates need a pile built this way; the pinned `wording_v2` pile has none, so current recipes are unchanged:
+
+```bash
+PYTHONPATH=$(python training_paths.py) python training/scripts/build_wording_pile.py write --url <base-url> --model <writer> --values --out <pile>.jsonl
+```
+
+Piles merge. `merge` combines wording piles into one with a manifest:
+
+```bash
+PYTHONPATH=$(python training_paths.py) python training/scripts/build_wording_pile.py merge --piles <pile-a>.jsonl <pile-b>.jsonl --out <merged>.jsonl --manifest <manifest>.json
+```
+
+The recipe `training/configs/generation/full_sft_v18_compact_pile_v3.yaml` is the compact v18 recipe pinned to the pile `training/configs/piles/wording_v3.jsonl`, wording_v2's templates plus value templates.
+
 ## Generation gates and snapshot backup
 
 `./sayso generate` snapshots the working tree to `refs/sayso/snapshots/<tree>` and runs the fast

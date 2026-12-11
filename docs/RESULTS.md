@@ -23,6 +23,84 @@ swapped (satellite-lights, lamp, vacuum-dock, timer-name and restore-volume phra
 (exact match, Jaccard 0.8). All candidates generated before this change are unverified and must be regenerated under
 the new gates.
 
+### Generator tooling and measurements, v21 (2026-12-10)
+Model: v21 final checkpoint traj-4226, Q4_K_M. Training sample: 10,000-row core of the v21 corpus. Eval: promotion 530 cases and probe set 802 cases.
+
+Pass rate by how the user refers to the device (promotion / probes):
+
+| Reference | Promotion | Probes |
+|---|---|---|
+| Exact entity name spoken | 245/258 (95.0%) | 486/527 (92.2%) |
+| Name not spoken (alias or generic words) | 134/162 (82.7%) | 65/161 (40.4%) |
+| Name not spoken, probes without lamp-tagged cases | — | 53/78 (67.9%) |
+
+Lamp-tagged cases drive most of the probe gap for unnamed references.
+
+By tool, promotion and probes combined:
+
+| Tool | Exact name spoken | Name not spoken |
+|---|---|---|
+| HassLightSet | 226/261 (86.6%) | 7/83 (8.4%) |
+| HassFanSetSpeed | 11/11 | 8/29 (27.6%) |
+| HassTurnOn | 177/180 (98.3%) | 50/59 (84.7%) |
+| HassTurnOff | 203/204 (99.5%) | 43/53 (81.1%) |
+
+Light and fan calls fail most when the name is not spoken.
+
+Training share of named tool calls where the name is not spoken (v21 sample, 6,693 named calls: exact name 75.7%, listed alias 4.8%, generic 19.5%): HassLightSet 7.1%, HassFanSetSpeed 9.2%, HassTurnOn 25.0%, HassTurnOff 34.9%.
+
+Same measure on combined-batch corpus 20261210T195218Z-2b469083 (27,168 named calls: exact name 68.9%, listed alias 6.7%, generic 24.5%): HassLightSet 26.3%, HassFanSetSpeed 58.8%.
+
+The combined batch has a larger unnamed share than the v21 sample for both tools.
+
+Wording effect among exact-name cases (utterance skeleton present in the 10,000-row training sample vs absent):
+
+| Set | Skeleton present | Skeleton absent |
+|---|---|---|
+| Promotion | 77/78 (98.7%) | 168/180 (93.3%) |
+| Probes | 196/204 (96.1%) | 290/323 (89.8%) |
+
+Exact-name cases pass more often when their skeleton appears in training.
+
+Act share among generic references per capability (v21 sample, act / clarify, act share):
+
+| Capability | Act / clarify | Act share |
+|---|---|---|
+| lights | 404/61 | 0.869 |
+| fans | 122/92 | 0.570 |
+| switches | 84/30 | 0.737 |
+| media_players | 420/39 | 0.915 |
+| climate | 27/16 | 0.628 |
+
+Fans have the lowest act share of the five capabilities, and climate is second lowest.
+
+`real_shape_rate` 1.0 on a 1,000-row sample of the v18 compact recipe, quota floors scaled down:
+
+| Device-list feature | Knob on | Knob off |
+|---|---|---|
+| Area named Bedroom | 793 | 117 |
+| Name ending in " 2" | 713 | 6 |
+| Appliance-named switch | 300 | 1 |
+| Model-style name | 761 | 0 |
+
+Exact name spoken, share of named calls: 77.0% on, 77.1% off. Default output with the knob off is byte-identical to the previous code on the same 1,000-row sample.
+
+The knob changes which device names appear in device lists, not how users refer to devices.
+
+Public Home Assistant entity registries on GitHub (186 files found by code search): 23 homes with 10 or more controllable non-demo entities, 520 entities, no user-set aliases.
+
+These homes have no user-set aliases, so they are not used as training homes.
+
+Intents dev set (OHF-Voice/intents `tests/en` at revision deb0cc8c, 798 cases, 62 homes): pinned scorer 451/798 (56.5%). Scored by whether the same devices and values are affected: 474/711 (66.7%), with 87 cases skipped because their gold call matches no device under the scorer's simple matching. By target type under that measure: named device 193/242 (79.8%), area or floor 77/122 (63.1%), timers 204/245 (83.3%), timers identified by their duration (start_hours, start_minutes) 0/102. Before the builder's labels were aligned with the existing cases (literal Home Assistant slots, 957 cases) the harness scored 450/957 (47.0%).
+
+The set measures Home Assistant's own grammar with unseen device names; the generator already uses the same project's sentence templates as seed wording.
+
+Blind label check, 200 rows of the v21 10,000-row sample, teacher qwen4-35b-a3b, seed 20261210, no request errors: act-versus-text agreement 179/200 (89.5%), same devices and values 131/200 (65.5%). By family under the same-devices-and-values measure: ordinary 80/114, junk 20/29, area 3/10, clarify 1/7, follow_up 7/7, status 7/7. Disagreement kinds: teacher acts where the gold label asks or declines 20, different tool 33, same tool on other devices 10, same devices with other values 5.
+
+Most disagreements come from the teacher's own conventions (it looks up state instead of asking, and returns empty timer arguments), so the check is a list of rows to review, not a pass or fail gate.
+
+Wording pile v3 (`training/configs/piles/wording_v3.jsonl`, sha256 cabfae63603febb8a909d667a428da9076df55967154b1b87626825d92ce2dd9): wording_v2's 1,934 templates plus 884 value templates written and verified by qwen4-35b-a3b. Writer: 1,399 candidates, 931 kept after filters (290 duplicates, 90 area-noun, 87 slot, 1 doubled noun); verifier: 884 agree, 28 disagree, 17 unnatural, 2 failed. Per op: lights.set_brightness 174, media_players.volume_set 168, lights.set_color 160, fans.set_speed 159, climate.set_temperature 118, covers.set_position 105. Build time: write 9 min 14 s, verify 50 s. A 1,000-row sample of the v18 compact recipe with this pile generated with every validation check passing; 175 of 1,000 rows were identical to the wording_v2 sample at the same position, so changing the pile reshuffles the corpus and is not a row-for-row comparison.
+
 ## SaySo trainer
 
 ### ROCm 10.2 and torch 2.14 for the trainer (2026-11-20)
