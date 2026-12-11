@@ -7,6 +7,7 @@ from generators.coverage import ABSENCE, classify_row
 from generators.deduplication import DuplicateTracker
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+SAYSO_ROOT = Path(__file__).resolve().parents[2]
 V23_RECIPE = REPO_ROOT / "configs" / "generation" / "full_sft_v18_compact_v23.yaml"
 BATCH1_RECIPE = REPO_ROOT / "configs" / "generation" / "full_sft_v18_compact_batch1.yaml"
 REPLY = "I can't find that device. It may not be exposed to me."
@@ -70,8 +71,8 @@ def test_knob_off_keeps_absence_slots_on_existing_families():
 
 
 def test_v23_config_loads_knob_and_keeps_batch1_otherwise():
-    v23 = GeneratorConfig.from_yaml(V23_RECIPE, repo_root=REPO_ROOT)
-    batch1 = GeneratorConfig.from_yaml(BATCH1_RECIPE, repo_root=REPO_ROOT)
+    v23 = GeneratorConfig.from_yaml(V23_RECIPE, repo_root=SAYSO_ROOT)
+    batch1 = GeneratorConfig.from_yaml(BATCH1_RECIPE, repo_root=SAYSO_ROOT)
     assert v23.absent_device_rate == 0.75
     assert batch1.absent_device_rate == 0.0
     assert v23.allocations["absence"] == 0.04
