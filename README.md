@@ -6,11 +6,11 @@ The prod right before the Qwen4 switch was Qwen3.8-27B-pi on llama.cpp Vulkan (2
 `patches/0011`-`0016`) with a DFlash 2 drafter on ROCm, before Qwen3.8-27B-pi returned. Earlier stacks are kept as history and describe previous production, not the current one: Swift-1.5 Qwen3.8-27B Q4_K_M + MTP draft + ngram-mod on RADV.
 The repository also hosts [SaySo training and wake tooling](sayso-training/README.md).
 
-Serving goal: maximum decode tok/s inside a fixed layout. Current layout: 2 slots sharing a unified 196608 context (`--kv-unified`), q8_0 KV, all layers on GPU. The GPU-only rule holds except explicit user-approved exceptions: the n-gram/Engram table (`per_layer_token_embd`) and the prompt cache stay in host RAM (the n-gram table via `--override-tensor per_layer_token_embd=CPU --lazy-mode on`). Qwen3.8-27B-pi ran 2 slots sharing 163840; Inkling-2-Mini on Nib and Swift-1.5 used 1 slot with the full 163840 context.
+Serving goal: maximum decode tok/s inside a fixed layout. Current layout: 4 slots sharing a unified 262144-token context (64K per slot, `--kv-unified`), q4_0 K/V cache (target and MTP draft), all layers on GPU, since 2026-12-10 about 5:20 PM CT. The GPU-only rule holds except explicit user-approved exceptions: the n-gram/Engram table (`per_layer_token_embd`) and the prompt cache stay in host RAM (the n-gram table via `--override-tensor per_layer_token_embd=CPU --lazy-mode on`). Qwen3.8-27B-pi ran 2 slots sharing 163840; Inkling-2-Mini on Nib and Swift-1.5 used 1 slot with the full 163840 context.
 
 ## Current prod layout (Qwen4-35B-A3B)
 
-Since 2026-12-04 5:46 PM CT. Image `sayso/llama.cpp:b13024-d2t-fuse-vulkan` (upstream llama.cpp b13024 plus `patches/0021-qwen4exp-mtp-d2t.patch` and `patches/0022-vulkan-hc-post-sigmoid-scale-fusion.patch`); the b12977 `ggml-b12977-vulkan` image is history in the 2026-12-04 entry of `docs/RESULTS.md`. Weights: model dir UD-IQ4_XS-d2t-mtp1207, a draft-vocab-trimmed copy of Qwen4-35B-A3B unsloth UD-IQ4_XS with the official Qwen4 MTP weights grafted in — a 19.1 GiB GPU shard plus a 10.7 GiB n-gram/Engram table shard. VRAM 22977 MiB at load (2026-12-08).
+Since 2026-12-04 5:46 PM CT; since 2026-12-10 about 5:20 PM CT the layout is 4 slots sharing a unified 262144-token context (64K per slot) with q4_0 K/V cache (target and MTP draft). Image `sayso/llama.cpp:b13024-d2t-fuse-vulkan` (upstream llama.cpp b13024 plus `patches/0021-qwen4exp-mtp-d2t.patch` and `patches/0022-vulkan-hc-post-sigmoid-scale-fusion.patch`); the b12977 `ggml-b12977-vulkan` image is history in the 2026-12-04 entry of `docs/RESULTS.md`. Weights: model dir UD-IQ4_XS-d2t-mtp1207, a draft-vocab-trimmed copy of Qwen4-35B-A3B unsloth UD-IQ4_XS with the official Qwen4 MTP weights grafted in — a 19.1 GiB GPU shard plus a 10.7 GiB n-gram/Engram table shard. VRAM 23271 MiB at load.
 Host profile `/srv/llm/sayso/scripts/llm-host/profiles/qwen4-35b-a3b.yml`, activated by the symlink `/srv/llm/run/llama-compose.active`, then `gpu serve`:
 
 ```bash
@@ -26,7 +26,7 @@ ln -sfn /srv/llm/sayso/scripts/llm-host/profiles/qwen3.8-27b-pi.yml /srv/llm/run
 gpu serve
 ```
 
-Key layout flags: `--override-tensor per_layer_token_embd=CPU`, `--lazy-mode on` (the n-gram table stays in host RAM, an explicit user-approved exception to the GPU-only rule), `--no-mmproj`, `-ngl 99`, `-fa on`, q8_0 KV (main and draft), `--ubatch-size 256`, `--ctx-size 196608 --parallel 2 --kv-unified`, `--ctx-checkpoints 8`, `--cache-ram 4096`, `--backend-sampling`. Speculative decoding, sampling defaults, and the `chat_template.pi.jinja` effort mapping are in the 2026-12-04 through 2026-12-07 entries in `docs/RESULTS.md`.
+Key layout flags: `--override-tensor per_layer_token_embd=CPU`, `--lazy-mode on` (the n-gram table stays in host RAM, an explicit user-approved exception to the GPU-only rule), `--no-mmproj`, `-ngl 99`, `-fa on`, q4_0 KV (main and draft), `--ubatch-size 256`, `--ctx-size 262144 --parallel 4 --kv-unified`, `--ctx-checkpoints 8`, `--cache-ram 4096`, `--backend-sampling`. Speculative decoding, sampling defaults, and the `chat_template.pi.jinja` effort mapping are in the 2026-12-04 through 2026-12-07 entries in `docs/RESULTS.md`.
 
 ## Layout
 
