@@ -85,6 +85,8 @@ def test_v23_config_loads_knob_and_keeps_batch1_otherwise():
         v23_dict.pop(key)
         batch1_dict.pop(key)
     assert v23_dict.pop("absent_device_rate") == 0.75
+    assert v23_dict.pop("unique_reference_rate") == 0.29
+    assert v23_dict.pop("prefix_named_timer_rate") == 0.41
     assert v23_dict.pop("allocations") != batch1_dict.pop("allocations")
     assert v23_dict == batch1_dict
 

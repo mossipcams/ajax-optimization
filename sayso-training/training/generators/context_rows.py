@@ -14,6 +14,7 @@ from generators.homes import (
     _AREAS,
     _ENTITY_TEMPLATES,
     _ROOM_LIGHTS,
+    _TIMER_NAMES,
     _eval_entity_names,
     fresh_words,
     generate_home,
@@ -21,6 +22,7 @@ from generators.homes import (
 )
 from generators.labels import render_example
 from generators.rendering import ha_brightness_pct
+from generators.stt_noise import _int_to_words
 from generators.tools import build_light_set, build_turn_off, build_turn_on
 from generators.utterances import finalize_training_utterance, generic_wording_is_unique
 from generators.validation import (
@@ -1087,4 +1089,92 @@ def unique_reference_row(
     )
     if row is not None:
         row["metadata"]["unique_reference"] = {"kind": kind, "operation": operation, "reference": reference}
+    return row, reason
+
+
+PREFIX_NAMED_TIMER_NAMES = tuple(name.removesuffix(" Timer").casefold() for name in _TIMER_NAMES)
+_PREFIX_TIMER_TEMPLATES = (
+    "start {article} {duration} {name} timer",
+    "set {article} {duration} {name} timer",
+    "can you start {article} {duration} {name} timer",
+    "could you set {article} {duration} {name} timer",
+)
+_PREFIX_TIMER_UNITS = (("second", 10, 90), ("minute", 2, 90), ("hour", 2, 3))
+_PREFIX_TIMER_UNIT_WEIGHTS = (5, 3, 2)
+
+
+def is_prefix_named_timer_slot(slot: dict[str, Any], config: GeneratorConfig) -> bool:
+    if not config.prefix_named_timer_rate or slot.get("family") != "ordinary":
+        return False
+    if slot.get("capability") != "timers" or slot.get("operation") != "start":
+        return False
+    rng = random.Random(zlib.crc32(f"prefix-named-timer:{slot['index']}:{config.seed}".encode()))
+    return rng.random() < config.prefix_named_timer_rate
+
+
+def _prefix_named_timer_phrase(name: str, rng: random.Random) -> tuple[str, dict[str, Any]]:
+    unit, low, high = rng.choices(_PREFIX_TIMER_UNITS, weights=_PREFIX_TIMER_UNIT_WEIGHTS)[0]
+    value = rng.randint(low, high)
+    words = _int_to_words(value) or str(value)
+    number = str(value) if rng.random() < 0.5 else words
+    article = "an" if words.startswith(("a", "e", "i", "o", "u")) else "a"
+    utterance = rng.choice(_PREFIX_TIMER_TEMPLATES).format(
+        article=article, duration=f"{number} {unit}", name=name,
+    )
+    return utterance, {f"{unit}s": value, "name": name}
+
+
+def prefix_named_timer_row(
+    slot: dict[str, Any],
+    config: GeneratorConfig,
+    rng: random.Random,
+    *,
+    attempt: int,
+    excluded: set[str],
+    dup_tracker: DuplicateTracker,
+    casing_counts: dict[str, Counter[str]] | None,
+) -> tuple[dict[str, Any] | None, str | None]:
+    home = generate_home(
+        slot["index"] + attempt * 10000,
+        slot["home_size"],
+        rng,
+        bare_name_rate=config.bare_name_rate,
+        real_shape_rate=config.real_shape_rate,
+        lamp_alias_lamps_only=config.lamp_alias_lamps_only,
+    )
+    name = rng.choice(PREFIX_NAMED_TIMER_NAMES)
+    utterance, arguments = _prefix_named_timer_phrase(name, rng)
+    semantic_id = f"prefix_named_timer_{slot['index']}"
+    spec = {
+        "candidate_id": semantic_id,
+        "seed": config.seed,
+        "category": "ordinary",
+        "subcategory": "HassStartTimer",
+        "home": home,
+        "expected": {"kind": "action", "calls": [{"name": "HassStartTimer", "arguments": arguments}]},
+        "target_names": [],
+        "spoken_targets": {},
+        "excluded_names": [],
+        "exclusion_scope": None,
+        "contrastive_group": None,
+        "phrasing_seed": None,
+        "request_hint": "",
+        "stt_corruption": None,
+        "utterance": utterance,
+        "capability": "timers",
+        "operation": "start",
+        "tier": CAPABILITIES["timers"].tier,
+        "semantic_id": semantic_id,
+        "family": "ordinary",
+        "removed_tools": [],
+        "full_tool_catalog": True,
+    }
+    spec["utterance"] = _casing_only_text(utterance, rng, upper=_balanced_upper(casing_counts, spec))
+    if check_fuzzy_eval_overlap(spec["utterance"]):
+        return None, "fuzzy_eval_overlap"
+    row, reason = _finish_context_row(
+        spec, config, excluded=excluded, dup_tracker=dup_tracker, user_texts=[spec["utterance"]], gate=_spec_gate,
+    )
+    if row is not None:
+        row["metadata"]["prefix_named_timer"] = {"name": name}
     return row, reason
