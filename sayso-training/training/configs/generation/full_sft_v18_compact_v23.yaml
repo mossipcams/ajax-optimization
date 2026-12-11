@@ -6,7 +6,7 @@ split: train
 output: training/datasets/sayso_full_sft_v23_compact_20261211.jsonl
 manifest: training/datasets/sayso_full_sft_v23_compact_20261211.manifest.json
 
-prompt_format: compact
+prompt_format: compact_area
 
 tokenizer:
   model: LiquidAI/LFM2.5-230M-Base

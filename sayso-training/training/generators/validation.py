@@ -15,7 +15,7 @@ from pathlib import Path
 import yaml
 
 from adapters.schema import ALLOWED_HASS_TOOLS, tool_schema_map, validate_tool_arguments, v2_openai_tools
-from generators.context import COMPACT_CONTRACT, STATIC_CONTEXT_HEADER
+from generators.context import COMPACT_AREA_CONTRACT, COMPACT_CONTRACT, STATIC_CONTEXT_HEADER
 from generators.tools import _OPERATION_TOOLS, HA_TOOL_NAMESPACES, namespaced_tool_name, script_tool_name
 from generators.capability_registry import CAPABILITIES, SupportLevel, entity_supports, is_satellite_name
 from generators.config import DEFAULT_TOKEN_BUDGET
@@ -648,13 +648,24 @@ def _compact_entities(system_prompt: str) -> tuple[dict[str, Any], ...]:
     return tuple(entities)
 
 
+_AREA_BLOCK_MARKER = "\nArea context:\n"
+_AREA_BLOCK = re.compile(
+    r"satellite_area: .+\ntarget_area: .+\ntarget_area_source: (?:explicit|multiple|satellite|none)"
+)
+
+
 def validate_emitted_row(row: dict[str, Any]) -> str | None:
-    if (row.get("metadata") or {}).get("contract") != COMPACT_CONTRACT:
+    contract = (row.get("metadata") or {}).get("contract")
+    if contract not in (COMPACT_CONTRACT, COMPACT_AREA_CONTRACT):
         return "compact_contract_metadata"
     messages = row.get("messages") or []
     if not messages or messages[0].get("role") != "system":
         return "compact_system_missing"
     content = _system_prompt(row)
+    if contract == COMPACT_AREA_CONTRACT:
+        content, marker, block = content.rpartition(_AREA_BLOCK_MARKER)
+        if not marker or not _AREA_BLOCK.fullmatch(block):
+            return "compact_area_block_missing"
     lines = content.split("\n")
     if "Devices:" not in lines:
         return "compact_device_list_missing"

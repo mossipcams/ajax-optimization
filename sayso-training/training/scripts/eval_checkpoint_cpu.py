@@ -94,7 +94,7 @@ def main() -> int:
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--baseline", type=Path, default=ROOT / "training/configs/training_baseline.json")
     parser.add_argument("--threads", type=int, default=4)
-    parser.add_argument("--prompt-format", choices=("sayso", "compact"), default="sayso")
+    parser.add_argument("--prompt-format", choices=("sayso", "compact", "compact_area"), default="sayso")
     args = parser.parse_args()
 
     build = gguf_predictor if args.checkpoint.endswith(".gguf") else checkpoint_predictor

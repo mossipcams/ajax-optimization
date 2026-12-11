@@ -898,12 +898,12 @@ def run_build(config: GeneratorConfig) -> dict[str, Any]:
     try:
         result = run_generation(config)
         rows = result["rows"]
-        if config.prompt_format == "compact":
+        if config.prompt_format in ("compact", "compact_area"):
             from generators.context import emit_compact_row
             from generators.manifest import dataset_hash
             from generators.validation import validate_emitted_row
 
-            rows = [emit_compact_row(row) for row in rows]
+            rows = [emit_compact_row(row, config.prompt_format) for row in rows]
             for row in rows:
                 reason = validate_emitted_row(row)
                 if reason:

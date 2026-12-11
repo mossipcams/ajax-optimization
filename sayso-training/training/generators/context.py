@@ -18,7 +18,7 @@ configure()
 from sayso_contract import area_context as _area_context
 from sayso_contract import compact_prompt
 
-from compact_format import compact_training_row
+from compact_format import compact_area_training_row, compact_training_row
 
 AreaContext = _area_context.AreaContext
 build_area_context = _area_context.build_area_context
@@ -57,8 +57,9 @@ DEVICE_CONTROL_TOOL_USAGE_PROMPT = (
 
 OVERVIEW_EXCLUDED_DOMAINS = frozenset({"calendar", "script"})
 
-PROMPT_FORMATS = ("sayso", "compact")
+PROMPT_FORMATS = ("sayso", "compact", "compact_area")
 COMPACT_CONTRACT = "compact_v2"
+COMPACT_AREA_CONTRACT = "compact_area_v1"
 PRODUCTION_CONTRACT = "production_v3"
 _prompt_format = "sayso"
 
@@ -186,8 +187,15 @@ def compact_system_prompt(home: dict[str, Any], utterance: str = "") -> str:
     )
 
 
-def emit_compact_row(row: dict[str, Any]) -> dict[str, Any]:
-    compact_row = compact_training_row(row)
+def emit_compact_row(row: dict[str, Any], fmt: str = "compact") -> dict[str, Any]:
+    if fmt == "compact_area":
+        compact_row = compact_area_training_row(row)
+        contract = COMPACT_AREA_CONTRACT
+    elif fmt == "compact":
+        compact_row = compact_training_row(row)
+        contract = COMPACT_CONTRACT
+    else:
+        raise ValueError(f"emit_compact_row needs a compact prompt_format, got {fmt!r}")
     metadata = dict(compact_row.get("metadata") or {})
-    metadata["contract"] = COMPACT_CONTRACT
+    metadata["contract"] = contract
     return {**compact_row, "metadata": metadata}

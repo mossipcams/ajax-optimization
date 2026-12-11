@@ -73,6 +73,7 @@ def test_knob_off_keeps_absence_slots_on_existing_families():
 def test_v23_config_loads_knob_and_keeps_batch1_otherwise():
     v23 = GeneratorConfig.from_yaml(V23_RECIPE, repo_root=SAYSO_ROOT)
     batch1 = GeneratorConfig.from_yaml(BATCH1_RECIPE, repo_root=SAYSO_ROOT)
+    assert v23.prompt_format == "compact_area"
     assert v23.absent_device_rate == 0.75
     assert batch1.absent_device_rate == 0.0
     assert v23.allocations["absence"] == 0.04
@@ -81,7 +82,7 @@ def test_v23_config_loads_knob_and_keeps_batch1_otherwise():
     assert round(sum(v23.allocations.values()), 6) == round(sum(batch1.allocations.values()), 6)
     v23_dict = v23.to_dict()
     batch1_dict = batch1.to_dict()
-    for key in ("output_path", "manifest_path", "recipe_path"):
+    for key in ("output_path", "manifest_path", "recipe_path", "prompt_format"):
         v23_dict.pop(key)
         batch1_dict.pop(key)
     assert v23_dict.pop("absent_device_rate") == 0.75

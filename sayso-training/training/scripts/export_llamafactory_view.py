@@ -17,10 +17,10 @@ from adapters.lfm import (
     expand_canonical_row_to_views,
 )
 
-from compact_format import compact_training_row
+from compact_format import compact_area_training_row, compact_training_row
 from homellm_format import homellm_training_row
 
-PROMPT_FORMATS = (None, "homellm", "compact")
+PROMPT_FORMATS = (None, "homellm", "compact", "compact_area")
 
 
 def export_canonical_jsonl(
@@ -44,6 +44,8 @@ def export_canonical_jsonl(
                 row = homellm_training_row(row)
             elif prompt_format == "compact":
                 row = compact_training_row(row)
+            elif prompt_format == "compact_area":
+                row = compact_area_training_row(row)
             views = expand_canonical_row_to_views(
                 row,
                 model_name=model_name,
@@ -84,7 +86,7 @@ def main() -> int:
         "--config",
         type=Path,
         default=None,
-        help="Render config YAML; prompt_format homellm/compact selects the training prompt format", 
+        help="Render config YAML; prompt_format homellm/compact/compact_area selects the training prompt format", 
     )
     args = parser.parse_args()
 
