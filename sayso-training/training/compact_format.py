@@ -33,6 +33,4 @@ def compact_area_training_row(row: dict[str, Any]) -> dict[str, Any]:
         home_from_static_context(source), _DATE_LINE, _area_from_sayso_system(source)
     )
     messages = compact_row["messages"]
-    messages = [{**messages[0], "content": system}, *messages[1:]]
-    messages = area_context.tools_before_area_messages(messages, compact_row["tools"])
-    return {**compact_row, "messages": messages, "tools": []}
+    return {**compact_row, "messages": [{**messages[0], "content": system}, *messages[1:]]}

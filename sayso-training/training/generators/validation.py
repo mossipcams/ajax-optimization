@@ -652,23 +652,6 @@ _AREA_BLOCK_MARKER = "\nArea context:\n"
 _AREA_BLOCK = re.compile(
     r"satellite_area: .+\ntarget_area: .+\ntarget_area_source: (?:explicit|multiple|satellite|none)"
 )
-_TOOL_LIST_PREFIX = "List of tools: "
-
-
-def _inlined_tools(content: str) -> tuple[str, list[dict[str, Any]] | None]:
-    head, _, tool_line = content.rpartition("\n")
-    if content.count("List of tools:") != 1 or not tool_line.startswith(_TOOL_LIST_PREFIX):
-        return content, None
-    try:
-        tools = json.loads(tool_line[len(_TOOL_LIST_PREFIX) :])
-    except json.JSONDecodeError:
-        return content, None
-    if not isinstance(tools, list) or not all(
-        isinstance(tool, dict) and isinstance(tool.get("function"), dict) and "name" in tool["function"]
-        for tool in tools
-    ):
-        return content, None
-    return head, tools
 
 
 def validate_emitted_row(row: dict[str, Any]) -> str | None:
@@ -683,11 +666,6 @@ def validate_emitted_row(row: dict[str, Any]) -> str | None:
         content, marker, block = content.rpartition(_AREA_BLOCK_MARKER)
         if not marker or not _AREA_BLOCK.fullmatch(block):
             return "compact_area_block_missing"
-        content, tools = _inlined_tools(content)
-        if tools is None:
-            return "compact_area_tool_list_missing"
-    else:
-        tools = row.get("tools") or []
     lines = content.split("\n")
     if "Devices:" not in lines:
         return "compact_device_list_missing"
@@ -697,6 +675,7 @@ def validate_emitted_row(row: dict[str, Any]) -> str | None:
         return "compact_prompt_forbidden_content"
     if lines[-1] != "User instruction:" or not lines[-2].startswith(_COMPACT_DATE_PREFIX):
         return "compact_prompt_tail_missing"
+    tools = row.get("tools") or []
     if any(
         tool["function"]["name"] not in ALLOWED_HASS_TOOLS and tool["function"].get("parameters") != _SCRIPT_PARAMETERS
         for tool in tools
