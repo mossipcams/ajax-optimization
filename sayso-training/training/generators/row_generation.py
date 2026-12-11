@@ -166,7 +166,9 @@ def _contrast_row(
 
     group_index, position = contrast_slot_position(slot["index"])
     try:
-        group = seeded_contrast_group(group_index, config.seed)
+        group = seeded_contrast_group(
+            group_index, config.seed, lamp_alias_lamps_only=config.lamp_alias_lamps_only,
+        )
     except ValueError as exc:
         return None, f"contrast_group_unbuildable: {exc}"
     if position >= len(group):
@@ -395,9 +397,13 @@ def generate_row(
     ):
         index = slot["index"] + attempt * 10000
         if rng.random() < GENERIC_PHRASE_SHARE:
-            shared = build_generic_phrase_spec(rng, index, slot["home_size"])
+            shared = build_generic_phrase_spec(
+                rng, index, slot["home_size"], lamp_alias_lamps_only=config.lamp_alias_lamps_only,
+            )
         else:
-            shared = build_shared_alias_spec(rng, index, slot["home_size"])
+            shared = build_shared_alias_spec(
+                rng, index, slot["home_size"], lamp_alias_lamps_only=config.lamp_alias_lamps_only,
+            )
         if shared is not None:
             return _shared_alias_row(
                 shared, config, rng, family=family, excluded=excluded,
@@ -584,6 +590,19 @@ def generate_row(
         bare_name_rate=config.bare_name_rate,
         real_shape_rate=config.real_shape_rate,
         switch_spoken_as_light_rate=1.0 if spoken_steer else 0.0,
+        shared_word_disambig_rate=(
+            0.0 if (real_home_row or variant is not None) else config.shared_word_disambig_rate
+        ),
+        appliance_plug_rate=(
+            0.0 if (real_home_row or variant is not None) else config.appliance_plug_rate
+        ),
+        generic_noun_extended_rate=(
+            0.0 if (real_home_row or variant is not None) else config.generic_noun_extended_rate
+        ),
+        colour_vocab_extended_rate=(
+            0.0 if (real_home_row or variant is not None) else config.colour_vocab_extended_rate
+        ),
+        lamp_alias_lamps_only=config.lamp_alias_lamps_only,
         request_intent={"area": absence_area} if absence_area else (variant.get("request_intent") if variant else None),
     )
     if real_home_row:
@@ -855,6 +874,8 @@ def generate_row(
         row["metadata"]["chatter_wrap"] = chatter_placement
     if family:
         row["metadata"]["family"] = family
+    if scenario.get("variant_tag") and scenario["target_entity"]["name"] in targets:
+        row["metadata"]["variant_tag"] = scenario["variant_tag"]
     gate_row = _labelled_gate_row(row)
     reason = validate_serialized_row(
         gate_row, token_budget=config.token_budget, tokenizer_model=config.tokenizer_model

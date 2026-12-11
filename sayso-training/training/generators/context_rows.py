@@ -178,6 +178,7 @@ def _timer_context_row(
         rng,
         bare_name_rate=config.bare_name_rate,
         real_shape_rate=config.real_shape_rate,
+        lamp_alias_lamps_only=config.lamp_alias_lamps_only,
     )
     call = plan["call"]
     spec = {
@@ -313,6 +314,7 @@ def _relative_brightness_row(
         rng,
         bare_name_rate=config.bare_name_rate,
         real_shape_rate=config.real_shape_rate,
+        lamp_alias_lamps_only=config.lamp_alias_lamps_only,
     )
     lights = [entity for entity in home["entities"] if entity["capability"] == "lights"]
     if not lights:
@@ -471,6 +473,7 @@ def _conversation_context_row(
         rng,
         bare_name_rate=config.bare_name_rate,
         real_shape_rate=config.real_shape_rate,
+        lamp_alias_lamps_only=config.lamp_alias_lamps_only,
     )
     entities = [entity for entity in home["entities"] if entity["capability"] == slot["capability"]]
     targets = _conversation_context_targets(slot["operation"], entities, rng)
@@ -635,6 +638,7 @@ def _restore_row(
         rng,
         bare_name_rate=config.bare_name_rate,
         real_shape_rate=config.real_shape_rate,
+        lamp_alias_lamps_only=config.lamp_alias_lamps_only,
     )
     capability, operation = slot["capability"], slot["operation"]
     candidates = [entity for entity in home["entities"] if entity["capability"] == capability]
@@ -733,6 +737,7 @@ def _conditional_row(
         rng,
         bare_name_rate=config.bare_name_rate,
         real_shape_rate=config.real_shape_rate,
+        lamp_alias_lamps_only=config.lamp_alias_lamps_only,
     )
     capability = slot["capability"]
     candidates = [entity for entity in home["entities"] if entity["capability"] == capability]

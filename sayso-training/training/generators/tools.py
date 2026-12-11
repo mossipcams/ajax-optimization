@@ -139,6 +139,12 @@ def build_turn_off(entity: dict[str, Any]) -> dict[str, Any]:
     return {"name": "HassTurnOff", "arguments": args}
 
 
+EXTENDED_LIGHT_COLOURS: tuple[str, ...] = (
+    "purple", "pink", "orange", "white", "cyan", "magenta",
+    "lavender", "teal", "turquoise", "gold", "lime", "crimson", "violet", "indigo",
+)
+
+
 def build_light_set(entity: dict[str, Any], rng: random.Random, operation: str) -> dict[str, Any]:
     args: dict[str, Any] = {"name": entity["name"], "domain": ["light"]}
     if operation == "set_brightness":

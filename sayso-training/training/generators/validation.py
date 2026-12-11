@@ -544,6 +544,7 @@ def validate_serialized_row(
         or gate_named_device_calls(row)
         or gate_unjustified_refusal(row)
         or gate_clarification(row)
+        or gate_duplicate_clarify(row)
         or gate_on_off_polarity(row)
         or gate_hidden_capability_refusal(row)
         or gate_call_referents(row)
@@ -1034,6 +1035,26 @@ def gate_clarification(row: dict[str, Any]) -> str | None:
         reason = _clarification_reason(candidates, reference, {**row, "messages": messages[:index]})
         if reason:
             return reason
+    return None
+
+
+def _duplicate_clarify_candidate(candidates: list[tuple[str, str | None]]) -> bool:
+    seen: set[str] = set()
+    for text, area in candidates:
+        spellings = _spellings(area if area is not None else text)
+        if spellings & seen:
+            return True
+        seen.update(spellings)
+    return False
+
+
+def gate_duplicate_clarify(row: dict[str, Any]) -> str | None:
+    for message in row.get("messages") or []:
+        if message.get("role") != "assistant" or not message.get("train_on_turn") or message.get("tool_calls"):
+            continue
+        candidates = _clarify_candidates(str(message.get("content") or ""))
+        if candidates is not None and _duplicate_clarify_candidate(candidates):
+            return "duplicate_clarify_candidate"
     return None
 
 

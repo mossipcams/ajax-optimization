@@ -553,7 +553,10 @@ def _run_generation(config: GeneratorConfig) -> dict[str, Any]:
                 if variant is not None:
                     want_grounding = bool(slot.get("grounding") or rng.random() < 0.5 or surplus)
                 elif grounding_deficit > 0 and (slot.get("grounding") or surplus):
-                    variant = generated_carrier_variant(slot["family"], attempts, config.seed)
+                    variant = generated_carrier_variant(
+                        slot["family"], attempts, config.seed,
+                        lamp_alias_lamps_only=config.lamp_alias_lamps_only,
+                    )
                     want_grounding = variant is not None
                 if want_grounding:
                     slot = {

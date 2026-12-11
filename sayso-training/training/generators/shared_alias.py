@@ -87,8 +87,6 @@ _KELVIN = (2700, 3000, 4000, 5000, 6500)
 
 @lru_cache(maxsize=1)
 def _eval_ambiguity_utterances() -> tuple[str, ...]:
-    # Phrases the eval's ambiguity cases already use are off limits as generic tails, so a tail
-    # cannot make an eval utterance ambiguous by accident.
     cases = _eval_cases_module()
     if cases is None:
         return ()
@@ -278,9 +276,11 @@ def _script_spec(rng: random.Random, index: int, home: dict[str, Any], evals: fr
     return _spec(index, home, candidates, utterance, alias, "scripts", "run")
 
 
-def build_shared_alias_spec(rng: random.Random, index: int, home_size: int = 16) -> dict[str, Any] | None:
+def build_shared_alias_spec(
+    rng: random.Random, index: int, home_size: int = 16, *, lamp_alias_lamps_only: bool = False,
+) -> dict[str, Any] | None:
     evals = _eval_entity_names()
-    home = generate_home(index, home_size, random.Random(f"shared_alias_home:{index}:{home_size}"), holdout=False)
+    home = generate_home(index, home_size, random.Random(f"shared_alias_home:{index}:{home_size}"), holdout=False, lamp_alias_lamps_only=lamp_alias_lamps_only)
     if rng.random() < SCRIPT_VARIANT_SHARE:
         spec = _script_spec(rng, index, home, evals)
         if spec is not None:
@@ -288,7 +288,9 @@ def build_shared_alias_spec(rng: random.Random, index: int, home_size: int = 16)
     return _light_spec(rng, index, home, evals)
 
 
-def build_generic_phrase_spec(rng: random.Random, index: int, home_size: int = 16) -> dict[str, Any] | None:
+def build_generic_phrase_spec(
+    rng: random.Random, index: int, home_size: int = 16, *, lamp_alias_lamps_only: bool = False,
+) -> dict[str, Any] | None:
     evals = _eval_entity_names()
-    home = generate_home(index, home_size, random.Random(f"shared_alias_home:{index}:{home_size}"), holdout=False)
+    home = generate_home(index, home_size, random.Random(f"shared_alias_home:{index}:{home_size}"), holdout=False, lamp_alias_lamps_only=lamp_alias_lamps_only)
     return _generic_phrase_spec(rng, index, home, evals)
