@@ -507,8 +507,6 @@ def pick_carrier_variant(
     slot: dict[str, Any], rng: random.Random, missing: Any = (), exclude: Any = ()
 ) -> dict[str, Any] | None:
     family = slot.get("family") or ""
-    # Blocked-request slots keep their own capability/operation and refusal wording; no catalogue
-    # variant may overwrite them, and no blocked pair may leak into an ordinary unsupported slot.
     if is_blocked_request(family, slot.get("capability"), slot.get("operation")):
         return None
     pool = [
@@ -568,7 +566,7 @@ _GROUP_ATTEMPTS = 8
 
 
 class ContrastCommandError(ValueError):
-    """No phrasing of this base's command clears the eval-overlap checks."""
+    pass
 
 
 CONTRAST_OPERATIONS: dict[str, tuple[str, ...]] = {
@@ -842,7 +840,6 @@ def contrast_command(
         key = f"{group_id}:{retry}"
         seed = request_seed_from_spec({**spec, "phrasing_seed": key})
         command = finalize_training_utterance(seed, random.Random(zlib.crc32(key.encode())))
-        # Same predicate the pipeline applies to synthetic rows; a rejected phrasing must not be retried as-is.
         if not (check_quality_eval_overlap(command) or check_fuzzy_eval_overlap(command)):
             return command
     raise ContrastCommandError(f"every contrast command for {group_id} overlaps an eval prompt")
@@ -855,15 +852,20 @@ def build_contrast_group(
     size: int | None = None,
     axes: tuple[str, ...] | None = None,
     variants: int | None = None,
+    lamp_alias_lamps_only: bool = False,
 ) -> list[dict[str, Any]]:
-    # Short commands such as "turn off the ceiling fan" can overlap an eval prompt under every phrasing seed,
-    # so a fresh base (and household) is drawn instead; the first draw is unchanged.
     for _ in range(_GROUP_ATTEMPTS - 1):
         try:
-            return _build_contrast_group(index, rng, size=size, axes=axes, variants=variants)
+            return _build_contrast_group(
+                index, rng, size=size, axes=axes, variants=variants,
+                lamp_alias_lamps_only=lamp_alias_lamps_only,
+            )
         except ContrastCommandError:
             continue
-    return _build_contrast_group(index, rng, size=size, axes=axes, variants=variants)
+    return _build_contrast_group(
+        index, rng, size=size, axes=axes, variants=variants,
+        lamp_alias_lamps_only=lamp_alias_lamps_only,
+    )
 
 
 def _build_contrast_group(
@@ -873,11 +875,15 @@ def _build_contrast_group(
     size: int | None,
     axes: tuple[str, ...] | None,
     variants: int | None,
+    lamp_alias_lamps_only: bool,
 ) -> list[dict[str, Any]]:
     from generators.homes import generate_home
 
     for _ in range(32):
-        household = generate_home(index, size or rng.choice((32, 64)), rng)
+        household = generate_home(
+            index, size or rng.choice((32, 64)), rng,
+            lamp_alias_lamps_only=lamp_alias_lamps_only,
+        )
         bases = _contrast_bases(household)
         if axes:
             bases = [
@@ -954,9 +960,12 @@ def _build_contrast_group(
     return group
 
 
-def seeded_contrast_group(group_index: int, seed: int) -> list[dict[str, Any]]:
+def seeded_contrast_group(
+    group_index: int, seed: int, *, lamp_alias_lamps_only: bool = False,
+) -> list[dict[str, Any]]:
     return build_contrast_group(
-        group_index, random.Random(seed * 1_000_003 + group_index), variants=CONTRAST_GROUP_SIZE
+        group_index, random.Random(seed * 1_000_003 + group_index), variants=CONTRAST_GROUP_SIZE,
+        lamp_alias_lamps_only=lamp_alias_lamps_only,
     )
 
 
@@ -979,11 +988,11 @@ def _targets_context_sensor(item: dict[str, Any]) -> bool:
     return item.get("target_name") in sensors
 
 
-def generated_carrier_variant(family: str, index: int, seed: int) -> dict[str, Any] | None:
+def generated_carrier_variant(
+    family: str, index: int, seed: int, *, lamp_alias_lamps_only: bool = False,
+) -> dict[str, Any] | None:
     from generators.gold import gold_matches_family
 
-    # "unsupported" has no generated carrier: its blocked-request slots must keep their own
-    # capability/operation, and this call does not know which slot it is filling.
     axes = GENERATED_CARRIER_AXES.get(family)
     if not axes:
         return None
@@ -991,7 +1000,9 @@ def generated_carrier_variant(family: str, index: int, seed: int) -> dict[str, A
     rng = random.Random(seed * 1_000_003 + group_index)
     axis = rng.choice(axes)
     try:
-        item = build_contrast_group(group_index, rng, axes=(axis,))[-1]
+        item = build_contrast_group(
+            group_index, rng, axes=(axis,), lamp_alias_lamps_only=lamp_alias_lamps_only,
+        )[-1]
     except ValueError:
         return None
     if not gold_matches_family(item["expected"], family) or _targets_context_sensor(item):

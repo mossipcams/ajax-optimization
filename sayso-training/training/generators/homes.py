@@ -588,6 +588,10 @@ _NICKNAMES = {
 _NICKNAME_KEYS = sorted(_NICKNAMES, key=len, reverse=True)
 
 
+def _drops_lamp_alias(alias: str, name: str, lamps_only: bool) -> bool:
+    return lamps_only and "lamp" in alias.casefold() and "lamp" not in name.casefold()
+
+
 def _nickname_alias(
     name: str, owners: tuple[str, ...], nickname_rng: random.Random, used: set[str]
 ) -> str | None:
@@ -1166,6 +1170,7 @@ def generate_home(
     bare_name_rate: float = 0.0,
     real_shape_rate: float = 0.0,
     holdout: bool | None = None,
+    lamp_alias_lamps_only: bool = False,
 ) -> dict[str, Any]:
     holdout = _holdout_mode(holdout)
     capabilities = _capability_slots(size, rng)
@@ -1213,10 +1218,10 @@ def generate_home(
                         "spotlights": "spots", "backlight": "backlighting"}
             alias = re.sub(r"\b(light|lights|lamp|lamps|spotlights|backlight)\b",
                            lambda match: synonyms[match[0].lower()], name, flags=re.I)
-            if alias.casefold() != name.casefold():
+            if alias.casefold() != name.casefold() and not _drops_lamp_alias(alias, name, lamp_alias_lamps_only):
                 aliases.append(alias)
         nickname = _nickname_alias(name, owners, nickname_rng, used_nicknames)
-        if nickname:
+        if nickname and not _drops_lamp_alias(nickname, name, lamp_alias_lamps_only):
             aliases.append(nickname)
             used_nicknames.add(nickname.casefold())
         entities.append(make_entity(name=name, capability=capability, area=area,
