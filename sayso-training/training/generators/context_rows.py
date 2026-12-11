@@ -10,6 +10,7 @@ from typing import Any
 from generators.capability_registry import CAPABILITIES
 from generators.config import GeneratorConfig
 from generators.deduplication import DuplicateTracker, pair_hash
+from generators.gold import target_names_from_expected
 from generators.homes import (
     _AREAS,
     _ENTITY_TEMPLATES,
@@ -1145,14 +1146,15 @@ def prefix_named_timer_row(
     name = rng.choice(PREFIX_NAMED_TIMER_NAMES)
     utterance, arguments = _prefix_named_timer_phrase(name, rng)
     semantic_id = f"prefix_named_timer_{slot['index']}"
+    expected = {"kind": "action", "calls": [{"name": "HassStartTimer", "arguments": arguments}]}
     spec = {
         "candidate_id": semantic_id,
         "seed": config.seed,
         "category": "ordinary",
         "subcategory": "HassStartTimer",
         "home": home,
-        "expected": {"kind": "action", "calls": [{"name": "HassStartTimer", "arguments": arguments}]},
-        "target_names": [],
+        "expected": expected,
+        "target_names": sorted(target_names_from_expected(expected)),
         "spoken_targets": {},
         "excluded_names": [],
         "exclusion_scope": None,
