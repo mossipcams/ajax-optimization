@@ -8,6 +8,19 @@ Since 2026-11, SOLO edit/review come from `hfbench.py` with Pi sampling (T1.0, t
 
 ## Generator trust
 
+### v22: batch1 generator knobs, 2026-12-11
+Model: LFM2.5-350M, 350m profile (2 epochs, 4226 steps). Dataset 20261210T195218Z-2b469083, generated with full_sft_v18_compact_batch1.yaml (lamp_alias_lamps_only, generic_noun_extended, appliance_plug, HA-valid colours; generator commit a04163a). Scored Q4_K_M on GPU (homellm_native harness, llama.cpp b13024 Vulkan, temp 0).
+
+| Checkpoint | Promotion (530) | Probes (802) |
+|---|---|---|
+| v21 final (traj-4226) | 462 | 649 |
+| v22 final (4226) | 478 | 699 |
+| v22 best promotion (2800, 3200) | 481 | 702 / 696 |
+
+Final vs final, paired: promotion +31/-15 (light_fan_settings +14/-1, ordinary +6/-1, aliases +3/-0; media 0/-3, unavailable +2/-4, timers 0/-2), probes +69/-19 (light_fan_settings +51/-1). Flags: wrong_domain 4 -> 0; tool_call_on_unavailable 17 -> 19; wrong_target_area 4 -> 5. v22 plateaus from about step 2400 (480 +/- 1).
+
+The batch1 canary failed on the 1.2-epoch profile (malformed output 0.083 > 0.05, warmup ends at step 253) and passed on the 2-epoch profile (16/24).
+
 ### SaySo eval pin bump exposes generator collisions (2026-11-18)
 SaySo pin bumped 7d77105 -> f854c8c. The promotion eval grew from 120 to 530 cases. The new
 `realistic_generated` cases are short, template-shaped commands (294 of 690 distinct prompts have 5 or fewer tokens).
