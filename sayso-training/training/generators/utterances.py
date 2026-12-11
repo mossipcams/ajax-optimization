@@ -609,8 +609,6 @@ def _volume_phrasing(target: str, call: dict[str, Any], seed: str) -> str:
     return f"adjust {target} volume"
 
 
-# Satellites are only adjusted relative to their current level, so self-volume is up/down only.
-# Eval phrasings ("speak louder", "you're too loud") are deliberately left out.
 _SELF_VOLUME_UP = ("turn yourself up", "turn yourself up a bit", "speak up", "speak up a bit", "make yourself a little louder")
 _SELF_VOLUME_DOWN = ("turn yourself down", "turn yourself down a notch", "turn yourself down a bit", "you're a bit too loud", "quiet down a little")
 
@@ -881,6 +879,27 @@ def _drop_leading_determiner(template: str, slot: str, value: str) -> str:
     return value
 
 
+_PILE_VALUE_ARGUMENTS: dict[str, str] = {
+    "lights.set_brightness": "brightness",
+    "lights.set_color": "color",
+    "fans.set_speed": "percentage",
+    "climate.set_temperature": "temperature",
+    "media_players.volume_set": "volume_level",
+    "covers.set_position": "position",
+}
+_PILE_VALUE_KEYS = frozenset(_PILE_VALUE_ARGUMENTS.values())
+
+
+def _pile_value_text(argument: str, value: Any, rng: random.Random) -> str | None:
+    if argument == "color":
+        return value if isinstance(value, str) and value else None
+    if not isinstance(value, int) or isinstance(value, bool):
+        return None
+    if argument == "temperature":
+        return f"{value} degrees"
+    return rng.choice((f"{value} percent", f"{value}%"))
+
+
 def _pile_seed(spec: dict[str, Any], seed: str) -> str:
     if _WORDING_PILE is None:
         return seed
@@ -900,10 +919,20 @@ def _pile_seed(spec: dict[str, Any], seed: str) -> str:
         slot, value = "area", str(arguments["area"])
     else:
         return seed
+    value_argument = _PILE_VALUE_ARGUMENTS.get(op)
+    value_row = value_argument is not None and set(arguments) & _PILE_VALUE_KEYS == {value_argument}
+    if value_row and not _WORDING_PILE.has_value(op, slot):
+        return seed
     key = spec.get("phrasing_seed") or spec.get("candidate_id") or f"seed:{spec.get('seed', 0)}"
     rng = random.Random(zlib.crc32(f"wording-pile:{key}".encode()))
     if rng.random() >= _WORDING_PILE_SHARE:
         return seed
+    if value_row:
+        entry = _WORDING_PILE.choose(op, slot, rng, value=True)
+        value_text = _pile_value_text(value_argument, arguments[value_argument], rng)
+        if value_text is None:
+            return seed
+        return _WORDING_PILE.render(entry, _drop_leading_determiner(entry["template"], entry["slot"], value), value_text)
     entry = _WORDING_PILE.choose(op, slot, rng)
     if entry is None:
         return seed

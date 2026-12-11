@@ -1,0 +1,60 @@
+{
+  "count": 2818,
+  "created": "2026-12-10T23:44:06+00:00",
+  "per_op": {
+    "climate.set_temperature": 118,
+    "covers.close": 88,
+    "covers.open": 115,
+    "covers.set_position": 105,
+    "fans.set_speed": 159,
+    "fans.turn_off": 123,
+    "fans.turn_on": 132,
+    "lights.set_brightness": 174,
+    "lights.set_color": 160,
+    "lights.turn_off": 112,
+    "lights.turn_on": 92,
+    "locks.lock": 106,
+    "locks.unlock": 98,
+    "media_players.mute": 78,
+    "media_players.pause": 42,
+    "media_players.play": 53,
+    "media_players.turn_off": 40,
+    "media_players.turn_on": 46,
+    "media_players.volume_down": 145,
+    "media_players.volume_set": 168,
+    "media_players.volume_up": 113,
+    "switches.turn_off": 77,
+    "switches.turn_on": 52,
+    "timers.cancel": 55,
+    "timers.cancel_all": 53,
+    "timers.pause": 42,
+    "timers.unpause": 81,
+    "vacuums.return_home": 126,
+    "vacuums.start": 65
+  },
+  "sha256": "cabfae63603febb8a909d667a428da9076df55967154b1b87626825d92ce2dd9",
+  "sources": [
+    {
+      "count": 1934,
+      "file": "wording_v2.jsonl",
+      "sha256": "570e5c945ea747918d864a859bb7d0d23ea3ce8b83e514096756a53a9c6c8685",
+      "verifiers": [
+        "qwen3.8-27b"
+      ],
+      "writers": [
+        "swift-1.5-qwen3.8-27b"
+      ]
+    },
+    {
+      "count": 884,
+      "file": "wording_v3_values.jsonl",
+      "sha256": "28e0a05d6fd4f3d8e180836ed6b642ad6299873450efbecef94c2f00662d5113",
+      "verifiers": [
+        "qwen4-35b-a3b"
+      ],
+      "writers": [
+        "qwen4-35b-a3b"
+      ]
+    }
+  ]
+}

@@ -10,22 +10,35 @@ PileEntry = dict[str, Any]
 
 _CACHE: dict[tuple[str, str], WordingPile] = {}
 
+_VALUE_PLACEHOLDER = "{value}"
+
 
 class WordingPile:
     def __init__(self, entries: list[PileEntry]):
         self.entries = list(entries)
         self._by_cell: dict[tuple[str, str], list[PileEntry]] = {}
+        self._by_value_cell: dict[tuple[str, str], list[PileEntry]] = {}
         for entry in self.entries:
-            self._by_cell.setdefault((entry["op"], entry["slot"]), []).append(entry)
+            slot_placeholder = "{" + entry["slot"] + "}"
+            if slot_placeholder not in entry["template"]:
+                raise ValueError(
+                    f"pile entry {entry.get('id')!r} template {entry['template']!r} lacks its {slot_placeholder} placeholder"
+                )
+            cells = self._by_value_cell if _VALUE_PLACEHOLDER in entry["template"] else self._by_cell
+            cells.setdefault((entry["op"], entry["slot"]), []).append(entry)
 
-    def choose(self, op: str, slot: str, rng: random.Random) -> PileEntry | None:
-        options = self._by_cell.get((op, slot))
+    def choose(self, op: str, slot: str, rng: random.Random, value: bool = False) -> PileEntry | None:
+        options = (self._by_value_cell if value else self._by_cell).get((op, slot))
         if not options:
             return None
         return rng.choice(options)
 
-    def render(self, entry: PileEntry, value: str) -> str:
-        return entry["template"].replace("{" + entry["slot"] + "}", value).strip()
+    def has_value(self, op: str, slot: str) -> bool:
+        return bool(self._by_value_cell.get((op, slot)))
+
+    def render(self, entry: PileEntry, value: str, value_text: str = "") -> str:
+        text = entry["template"].replace("{" + entry["slot"] + "}", value)
+        return text.replace(_VALUE_PLACEHOLDER, value_text).strip()
 
     def ops(self) -> list[str]:
         return sorted({entry["op"] for entry in self.entries})
