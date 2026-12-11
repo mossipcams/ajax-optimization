@@ -1,4 +1,4 @@
-# Full fine-tune corpus v23: full_sft_v18_compact_batch1 plus absent-device denial rows (about 3% of rows: absence allocation 0.04 x absent_device_rate 0.75). Unexposed devices get the text reply "I can't find that device. It may not be exposed to me." with no tool call.
+# Full fine-tune corpus v23: full_sft_v18_compact_batch1 plus absent-device denial rows (about 3% of rows: absence allocation 0.04 x absent_device_rate 0.75). Unexposed devices get the text reply "I can't find that device. It may not be exposed to me." with no tool call. Unique-reference act rows (about 3%: ordinary light on/off slots x unique_reference_rate 0.29, allocations unchanged) name one light the home has exactly one of, by head noun, unique alias, or exact name, and get a direct tool call.
 version: 1
 count: 40000
 seed: 20261118
@@ -87,6 +87,7 @@ generation:
   appliance_plug_rate: 1.0
   colour_vocab_extended_rate: 0.7
   absent_device_rate: 0.75
+  unique_reference_rate: 0.29
 
 wording_pile:
   path: training/configs/piles/wording_v2.jsonl

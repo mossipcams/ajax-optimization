@@ -10,12 +10,21 @@ from typing import Any
 from generators.capability_registry import CAPABILITIES
 from generators.config import GeneratorConfig
 from generators.deduplication import DuplicateTracker, pair_hash
-from generators.homes import _AREAS, _ENTITY_TEMPLATES, generate_home
+from generators.homes import (
+    _AREAS,
+    _ENTITY_TEMPLATES,
+    _ROOM_LIGHTS,
+    _eval_entity_names,
+    fresh_words,
+    generate_home,
+    make_entity,
+)
 from generators.labels import render_example
 from generators.rendering import ha_brightness_pct
-from generators.tools import build_turn_off, build_turn_on
-from generators.utterances import finalize_training_utterance
+from generators.tools import build_light_set, build_turn_off, build_turn_on
+from generators.utterances import finalize_training_utterance, generic_wording_is_unique
 from generators.validation import (
+    check_fuzzy_eval_overlap,
     check_quality_eval_overlap,
     validate_row,
     validate_serialized_row,
@@ -927,3 +936,155 @@ def absent_device_row(
     return _finish_context_row(
         spec, config, excluded=excluded, dup_tracker=dup_tracker, user_texts=[spec["utterance"]], gate=_spec_gate,
     )
+
+
+UNIQUE_REFERENCE_KINDS = ("head_noun", "alias", "exact_name")
+UNIQUE_REFERENCE_SLOT_OPERATIONS = ("turn_on", "turn_off")
+_UNIQUE_REFERENCE_OPERATIONS = ("turn_on", "turn_off", "set_brightness")
+_UNIQUE_REFERENCE_ON_OFF: dict[str, tuple[str, ...]] = {
+    "turn_on": (
+        "turn on the {ref}",
+        "switch on the {ref}",
+        "could you turn on the {ref}?",
+        "turn the {ref} on",
+    ),
+    "turn_off": (
+        "turn off the {ref}",
+        "switch off the {ref}",
+        "please switch the {ref} off",
+        "turn the {ref} off",
+    ),
+}
+_UNIQUE_REFERENCE_BRIGHTNESS = (
+    "set the {ref} to {level}%",
+    "dim the {ref} to {level} percent",
+    "set the {ref} brightness to {level} percent",
+)
+_UNIQUE_REFERENCE_LAMP_NAMES = tuple(dict.fromkeys(
+    name for values in _ROOM_LIGHTS.values() for name in values if name.endswith("Lamp")
+))
+_UNIQUE_REFERENCE_NOUNS = tuple(dict.fromkeys(
+    name for values in _ROOM_LIGHTS.values() for name in values if "lamp" not in name.casefold()
+))
+
+
+def is_unique_reference_slot(slot: dict[str, Any], config: GeneratorConfig) -> bool:
+    if not config.unique_reference_rate or slot.get("family") != "ordinary":
+        return False
+    if slot.get("capability") != "lights" or slot.get("operation") not in UNIQUE_REFERENCE_SLOT_OPERATIONS:
+        return False
+    rng = random.Random(zlib.crc32(f"unique-reference:{slot['index']}:{config.seed}".encode()))
+    return rng.random() < config.unique_reference_rate
+
+
+def _unique_reference_plan(home: dict[str, Any], kind: str, rng: random.Random) -> tuple[str, str] | None:
+    area = rng.choice(home["areas"])
+    floor = home["area_floors"][area]
+    home["entities"] = [
+        entity for entity in home["entities"]
+        if (entity["capability"], entity["area"]) != ("lights", area)
+    ]
+    evals = _eval_entity_names()
+    taken = {text.casefold() for entity in home["entities"] for text in [entity["name"], *entity.get("aliases", [])]}
+    modifier, sibling_modifier = rng.sample(fresh_words(), 2)
+    noun = rng.choice(_UNIQUE_REFERENCE_NOUNS)
+    alias: str | None = None
+    if kind == "head_noun":
+        name = f"{area} {rng.choice(_UNIQUE_REFERENCE_LAMP_NAMES)}"
+        sibling = f"{area} {noun}"
+        reference = f"{area.casefold()} lamp"
+    elif kind == "alias":
+        name = f"{area} {rng.choice(_UNIQUE_REFERENCE_LAMP_NAMES)}"
+        sibling = f"{area} {modifier} {noun}"
+        alias = f"{modifier.casefold()} lamp"
+        reference = alias
+    else:
+        name = f"{area} {modifier} {noun}"
+        sibling = f"{area} {sibling_modifier} {noun}"
+        reference = name.casefold()
+    names = [name, sibling, *([alias] if alias else [])]
+    if any(text.casefold() in taken or text.casefold() in evals for text in names):
+        return None
+    target_aliases = [name, *([alias] if alias else [])]
+    home["entities"].append(make_entity(
+        name=name, capability="lights", area=area, floor=floor, rng=rng, aliases=target_aliases,
+    ))
+    home["entities"].append(make_entity(
+        name=sibling, capability="lights", area=area, floor=floor, rng=rng, aliases=[sibling],
+    ))
+    home["size"] = len(home["entities"])
+    target = home["entities"][-2]
+    if kind == "head_noun" and not generic_wording_is_unique(home["entities"], target, area, "lamp", reference):
+        return None
+    return name, reference
+
+
+def unique_reference_row(
+    slot: dict[str, Any],
+    config: GeneratorConfig,
+    rng: random.Random,
+    *,
+    attempt: int,
+    excluded: set[str],
+    dup_tracker: DuplicateTracker,
+    casing_counts: dict[str, Counter[str]] | None,
+) -> tuple[dict[str, Any] | None, str | None]:
+    home = generate_home(
+        slot["index"] + attempt * 10000,
+        slot["home_size"],
+        rng,
+        bare_name_rate=config.bare_name_rate,
+        real_shape_rate=config.real_shape_rate,
+        lamp_alias_lamps_only=config.lamp_alias_lamps_only,
+    )
+    kind = UNIQUE_REFERENCE_KINDS[slot["index"] % len(UNIQUE_REFERENCE_KINDS)]
+    plan = _unique_reference_plan(home, kind, rng)
+    if plan is None:
+        return None, "unique_reference_name_taken"
+    name, reference = plan
+    target = next(entity for entity in home["entities"] if entity["name"] == name)
+    operation = _UNIQUE_REFERENCE_OPERATIONS[
+        (slot["index"] // len(UNIQUE_REFERENCE_KINDS)) % len(_UNIQUE_REFERENCE_OPERATIONS)
+    ]
+    if operation == "set_brightness":
+        call = build_light_set(target, rng, "set_brightness")
+        utterance = rng.choice(_UNIQUE_REFERENCE_BRIGHTNESS).format(
+            ref=reference, level=call["arguments"]["brightness"],
+        )
+    else:
+        call = build_turn_on(target) if operation == "turn_on" else build_turn_off(target)
+        utterance = rng.choice(_UNIQUE_REFERENCE_ON_OFF[operation]).format(ref=reference)
+    semantic_id = f"unique_reference_{slot['index']}"
+    spec = {
+        "candidate_id": semantic_id,
+        "seed": config.seed,
+        "category": "ordinary",
+        "subcategory": call["name"],
+        "home": home,
+        "expected": {"kind": "action", "calls": [call]},
+        "target_names": [name],
+        "spoken_targets": {name: reference},
+        "excluded_names": [],
+        "exclusion_scope": None,
+        "contrastive_group": None,
+        "phrasing_seed": None,
+        "request_hint": "",
+        "stt_corruption": None,
+        "utterance": utterance,
+        "capability": "lights",
+        "operation": operation,
+        "tier": CAPABILITIES["lights"].tier,
+        "semantic_id": semantic_id,
+        "family": "ordinary",
+        "removed_tools": [],
+        "full_tool_catalog": True,
+    }
+    spec["utterance"] = _casing_only_text(utterance, rng, upper=_balanced_upper(casing_counts, spec))
+    if check_fuzzy_eval_overlap(spec["utterance"]):
+        return None, "fuzzy_eval_overlap"
+    row, reason = _finish_context_row(
+        spec, config, excluded=excluded, dup_tracker=dup_tracker, user_texts=[spec["utterance"]], gate=_spec_gate,
+    )
+    if row is not None:
+        row["metadata"]["unique_reference"] = {"kind": kind, "operation": operation, "reference": reference}
+    return row, reason

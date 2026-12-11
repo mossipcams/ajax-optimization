@@ -30,6 +30,8 @@ from generators.shared_alias import SHARED_ALIAS_RATE, build_generic_phrase_spec
 from generators.context_rows import (
     absent_device_row,
     is_absent_device_slot,
+    is_unique_reference_slot,
+    unique_reference_row,
     _CONDITIONAL_READ,
     _CONDITIONAL_TEMPLATES,
     _CONVERSATION_CONTEXT_CORRECT,
@@ -445,6 +447,16 @@ def generate_row(
         )
     if family == "restore":
         return _restore_row(
+            slot,
+            config,
+            rng,
+            attempt=attempt,
+            excluded=excluded,
+            dup_tracker=dup_tracker,
+            casing_counts=casing_counts,
+        )
+    if is_unique_reference_slot(slot, config):
+        return unique_reference_row(
             slot,
             config,
             rng,

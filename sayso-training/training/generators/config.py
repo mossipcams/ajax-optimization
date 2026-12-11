@@ -63,6 +63,7 @@ class GeneratorConfig:
     colour_vocab_extended_rate: float = 0.0
     lamp_alias_lamps_only: bool = False
     absent_device_rate: float = 0.0
+    unique_reference_rate: float = 0.0
     area_distribution_path: Path | None = None
     min_positive_per_operation: int = 1
     min_positive_per_tool: int = 1
@@ -100,6 +101,7 @@ class GeneratorConfig:
             "appliance_plug_rate",
             "generic_noun_extended_rate",
             "colour_vocab_extended_rate",
+            "unique_reference_rate",
             "stt_log_rate",
             "min_behavior_share",
         ):
@@ -237,6 +239,7 @@ class GeneratorConfig:
             colour_vocab_extended_rate=float(gen.get("colour_vocab_extended_rate", 0.0)),
             lamp_alias_lamps_only=bool(gen.get("lamp_alias_lamps_only", False)),
             absent_device_rate=float(gen.get("absent_device_rate", 0.0)),
+            unique_reference_rate=float(gen.get("unique_reference_rate", 0.0)),
             area_distribution_path=area_distribution_path,
             recipe_count=int(raw.get("count", 0)),
             min_positive_per_operation=int(coverage.get("min_positive_per_operation", 1)),
@@ -313,6 +316,8 @@ class GeneratorConfig:
             data["lamp_alias_lamps_only"] = True
         if self.absent_device_rate:
             data["absent_device_rate"] = self.absent_device_rate
+        if self.unique_reference_rate:
+            data["unique_reference_rate"] = self.unique_reference_rate
         if self.ordinary_ops:
             data["ordinary_ops"] = [f"{cap}.{op}" for cap, op in self.ordinary_ops]
         if self.prompt_format != "sayso":
