@@ -13,3 +13,10 @@ models:
     batch: 1
     accum: 18
     extra_args: ["--merge-views", "--cutoff", "9216"]
+  350mshort:
+    trainer_model: /workspace/host/lfm/models/LFM2.5-350M-Base-sayso
+    lr: "2e-5"
+    warmup_ratio: 0.1
+    batch: 1
+    accum: 18
+    extra_args: ["--merge-views", "--cutoff", "9216", "--epochs", "1.2"]

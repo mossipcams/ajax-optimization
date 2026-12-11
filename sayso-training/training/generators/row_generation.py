@@ -166,7 +166,9 @@ def _contrast_row(
 
     group_index, position = contrast_slot_position(slot["index"])
     try:
-        group = seeded_contrast_group(group_index, config.seed)
+        group = seeded_contrast_group(
+            group_index, config.seed, lamp_alias_lamps_only=config.lamp_alias_lamps_only,
+        )
     except ValueError as exc:
         return None, f"contrast_group_unbuildable: {exc}"
     if position >= len(group):
@@ -211,7 +213,6 @@ def _contrast_row(
         family="contrast",
         offered_tool_count=len(row["tools"]),
         real_home=False,
-        # Every contrast variant is a counterfactual of the same command, so it counts toward grounding.
         grounding_family=f"ground_generated_{item['contrast_axis']}",
         discrimination=False,
         contrast_group=item["contrast_group"],
@@ -228,8 +229,6 @@ def _contrast_row(
 
 
 def _rephrase_past_eval_overlap(spec: dict[str, Any]) -> None:
-    # A real-home phrasing is keyed by its candidate id, so a rejected phrasing would repeat on every
-    # retry. Re-render under fresh phrasing seeds until the utterance is off the exact eval prompts.
     base = spec.get("phrasing_seed") or spec.get("candidate_id", "")
     for attempt in range(1, REAL_HOME_REPHRASE_LIMIT + 1):
         if not check_quality_eval_overlap(spec["utterance"]):
@@ -398,9 +397,13 @@ def generate_row(
     ):
         index = slot["index"] + attempt * 10000
         if rng.random() < GENERIC_PHRASE_SHARE:
-            shared = build_generic_phrase_spec(rng, index, slot["home_size"])
+            shared = build_generic_phrase_spec(
+                rng, index, slot["home_size"], lamp_alias_lamps_only=config.lamp_alias_lamps_only,
+            )
         else:
-            shared = build_shared_alias_spec(rng, index, slot["home_size"])
+            shared = build_shared_alias_spec(
+                rng, index, slot["home_size"], lamp_alias_lamps_only=config.lamp_alias_lamps_only,
+            )
         if shared is not None:
             return _shared_alias_row(
                 shared, config, rng, family=family, excluded=excluded,
@@ -565,8 +568,6 @@ def generate_row(
             scenario_index = variant["rng_index"]
 
     if robustness == "exclusion" and operation == "query_state":
-        # An exclusion ("but leave X alone") is an action concept; a status question has no clause to
-        # carry it. Give the exclusion slot a trainable action op on the same capability instead.
         actions = sorted(op.name for op in trainable_operations(CAPABILITIES[capability]))
         if actions:
             operation = rng.choice(actions)
@@ -588,6 +589,19 @@ def generate_row(
         family=None if real_home_row and family in REAL_HOME_REFUSAL_FAMILIES else family,
         bare_name_rate=config.bare_name_rate,
         switch_spoken_as_light_rate=1.0 if spoken_steer else 0.0,
+        shared_word_disambig_rate=(
+            0.0 if (real_home_row or variant is not None) else config.shared_word_disambig_rate
+        ),
+        appliance_plug_rate=(
+            0.0 if (real_home_row or variant is not None) else config.appliance_plug_rate
+        ),
+        generic_noun_extended_rate=(
+            0.0 if (real_home_row or variant is not None) else config.generic_noun_extended_rate
+        ),
+        colour_vocab_extended_rate=(
+            0.0 if (real_home_row or variant is not None) else config.colour_vocab_extended_rate
+        ),
+        lamp_alias_lamps_only=config.lamp_alias_lamps_only,
         request_intent={"area": absence_area} if absence_area else (variant.get("request_intent") if variant else None),
     )
     if real_home_row:
@@ -859,6 +873,8 @@ def generate_row(
         row["metadata"]["chatter_wrap"] = chatter_placement
     if family:
         row["metadata"]["family"] = family
+    if scenario.get("variant_tag") and scenario["target_entity"]["name"] in targets:
+        row["metadata"]["variant_tag"] = scenario["variant_tag"]
     gate_row = _labelled_gate_row(row)
     reason = validate_serialized_row(
         gate_row, token_budget=config.token_budget, tokenizer_model=config.tokenizer_model

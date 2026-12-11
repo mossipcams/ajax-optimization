@@ -125,6 +125,7 @@ with the profile recipe below. The full run also passes `--promotion-record`. Ev
   |---|---|---|---|---|---|---|
   | `230m` (default) | `LFM2.5-230M-Base` | `5e-5` | `0.1` | `1` | `32` | none |
   | `350m` | `LFM2.5-350M-Base-sayso` | `2e-5` | `0.1` | `1` | `18` | `--merge-views --cutoff 9216` |
+  | `350mshort` | `LFM2.5-350M-Base-sayso` | `2e-5` | `0.1` | `1` | `18` | `--merge-views --cutoff 9216 --epochs 1.2` |
 
   Batch 1 with accumulation is used because batch 8 x accum 4 measured 23% slower per step on the 7900 XTX; ROCm SDPA has no flash kernel with a padding mask.
   The `350m` `--cutoff 9216` covers the v20 champion corpus (longest row 8250 tokens, above the trainer
@@ -217,7 +218,7 @@ direction rather than proceeding.
 
 ## Pipeline invariants
 
-1. **Base model comes from a reviewed model profile.** `training/configs/models.yaml` defines the profiles, and each sets the trainer base model (`trainer_model`) and its recipe (`lr`, `warmup_ratio`, `batch`, `accum`, `extra_args`). Today `230m` = `LFM2.5-230M-Base` and `350m` = `LFM2.5-350M-Base-sayso`. `--model <profile>` selects one on `./sayso run`, `canary`, and `train` (default `230m`); the canary profile must match the train profile, and `train` refuses a mismatch. Defined by `model_profile` and `train_recipe` in `sayso`, the recipe table in stage 3, and the `--model` default in `training/scripts/sayso_trainer.py`.
+1. **Base model comes from a reviewed model profile.** `training/configs/models.yaml` defines the profiles, and each sets the trainer base model (`trainer_model`) and its recipe (`lr`, `warmup_ratio`, `batch`, `accum`, `extra_args`). Today `230m` = `LFM2.5-230M-Base`, `350m` = `LFM2.5-350M-Base-sayso`, and experimental `350mshort` = `LFM2.5-350M-Base-sayso` (`350m` plus `--epochs 1.2`, for the v21 follow-up generator batch run, user-approved 2026-12-10; `350m` training stopped improving around step 2400 of its 2-epoch run). `--model <profile>` selects one on `./sayso run`, `canary`, and `train` (default `230m`); the canary profile must match the train profile, and `train` refuses a mismatch. Defined by `model_profile` and `train_recipe` in `sayso`, the recipe table in stage 3, and the `--model` default in `training/scripts/sayso_trainer.py`.
 2. **Full-parameter fine-tuning from fresh Base — no LoRA/adapter, no continued merge.** Defined by
    `AutoModelForCausalLM.from_pretrained` with no PEFT/LoRA/adapter call in `training/scripts/sayso_trainer.py`.
 3. **BF16 weights and compute; no FP32 master weights.** Defined by `dtype=torch.bfloat16` on

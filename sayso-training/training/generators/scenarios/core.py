@@ -21,7 +21,7 @@ from generators.capability_registry import (
 )
 from generators.gold import gold_from_scenario, names_of, target_names_from_expected
 from generators.correction import entity_name_contains_area
-from generators.tools import namespaced_tool_name
+from generators.tools import EXTENDED_LIGHT_COLOURS, namespaced_tool_name
 from generators.planning import GENERIC_CONTRAST_RATE
 from generators.utterances import _plural, generic_wording_is_unique, names_other_device
 from generators.homes import (
@@ -283,15 +283,44 @@ _TIMER_PAIR_RATE = 0.2
 
 
 def _is_timer_pair(index: int, seed: int) -> bool:
-    # Own RNG so choosing a timer pair leaves the existing multi_action draws untouched.
     pair_rng = random.Random(zlib.crc32(f"timer-pair:{index}:{seed}".encode()))
     return pair_rng.random() < _TIMER_PAIR_RATE
 
 
 _GENERIC_CONTRAST_OPERATIONS = frozenset({"turn_on", "turn_off"})
 _GENERIC_CONTRAST_CAPABILITIES = frozenset({"lights", "media_players"})
-_GENERIC_CONTRAST_NOUNS = {"lights": ("light",)}
+_GENERIC_CONTRAST_NOUNS = {"lights": ("light",), "fans": ("fan",)}
+_GENERIC_EXTENDED_OPERATIONS = {
+    "fans": frozenset({"turn_on", "turn_off", "set_speed"}),
+    "lights": frozenset({"set_brightness", "set_color", "set_color_temperature"}),
+    "media_players": frozenset({"volume_set", "volume_up", "volume_down"}),
+}
 _GENERIC_AREA_FIRST_RATE = 0.6
+
+
+def _is_generic_noun_extended(capability: str, operation: str) -> bool:
+    return operation in _GENERIC_EXTENDED_OPERATIONS.get(capability, frozenset())
+
+
+def _colour_vocab_extended_colour(
+    capability: str, operation: str, index: int, seed: int, extended_rate: float,
+) -> str | None:
+    if capability != "lights" or operation != "set_color" or extended_rate <= 0.0:
+        return None
+    gate_rng = random.Random(zlib.crc32(f"colour-vocab-extended:{index}:{seed}".encode()))
+    if gate_rng.random() >= extended_rate:
+        return None
+    return gate_rng.choice(EXTENDED_LIGHT_COLOURS)
+
+
+def _set_expected_light_colour(expected: dict[str, Any], colour: str) -> bool:
+    changed = False
+    for call in expected.get("calls") or []:
+        arguments = call.get("arguments")
+        if call.get("name") == "HassLightSet" and isinstance(arguments, dict) and "color" in arguments:
+            arguments["color"] = colour
+            changed = True
+    return changed
 
 
 def _inject_generic_target(
@@ -317,12 +346,19 @@ def _inject_generic_target(
 
 def _generic_contrast_target(
     home: dict[str, Any], cap_entities: list[dict[str, Any]], capability: str, operation: str,
-    index: int, seed: int,
+    index: int, seed: int, extended_rate: float = 0.0,
 ) -> tuple[dict[str, Any], str] | None:
-    if capability not in _GENERIC_CONTRAST_CAPABILITIES or operation not in _GENERIC_CONTRAST_OPERATIONS:
+    extended = _is_generic_noun_extended(capability, operation)
+    if extended:
+        if extended_rate <= 0.0:
+            return None
+        gate_rng = random.Random(zlib.crc32(f"generic-noun-extended:{index}:{seed}".encode()))
+        if gate_rng.random() >= extended_rate:
+            return None
+    elif capability not in _GENERIC_CONTRAST_CAPABILITIES or operation not in _GENERIC_CONTRAST_OPERATIONS:
         return None
     rng = random.Random(zlib.crc32(f"generic-contrast:{index}:{seed}".encode()))
-    if rng.random() >= GENERIC_CONTRAST_RATE:
+    if not extended and rng.random() >= GENERIC_CONTRAST_RATE:
         return None
     area = home["sayso_entity_area"]
     domain = CAPABILITIES[capability].domain
@@ -398,6 +434,195 @@ def _switch_spoken_as_light(
     return None
 
 
+_APPLIANCE_PLUG_NOUNS = (
+    "air fryer", "aquarium", "blender", "bread maker", "bread machine", "coffee maker",
+    "coffee machine", "dishwasher", "fish tank", "fountain", "fridge", "heater", "juicer",
+    "kettle", "microwave", "mixer", "rice cooker", "slow cooker", "toaster",
+)
+
+_APPLIANCE_PLUG_INJECT_NAMES = (
+    ("Kettle Plug", ("kettle",)),
+    ("Coffee Maker Plug", ("coffee maker", "coffee machine")),
+    ("Toaster Plug", ("toaster",)),
+    ("Air Fryer Plug", ("air fryer",)),
+    ("Blender Plug", ("blender",)),
+    ("Juicer Plug", ("juicer",)),
+    ("Rice Cooker Plug", ("rice cooker",)),
+    ("Slow Cooker Plug", ("slow cooker",)),
+    ("Aquarium Plug", ("aquarium",)),
+    ("Fountain Plug", ("fountain",)),
+)
+
+_APPLIANCE_PLUG_HEAVY_NAMES = frozenset({"Kettle Plug", "Coffee Maker Plug"})
+_APPLIANCE_PLUG_HEAVY_COPIES = 4
+
+
+def _appliance_plug_phrase_unique(
+    entities: list[dict[str, Any]], target: dict[str, Any], noun: str
+) -> bool:
+    words = set(noun.split())
+    for other in entities:
+        if other["name"] == target["name"]:
+            continue
+        for text in (other["name"], *(other.get("aliases") or [])):
+            if words & set(str(text).casefold().split()):
+                return False
+    return True
+
+
+def _appliance_plug_phrase(target: dict[str, Any]) -> list[str]:
+    candidates: list[str] = []
+    for alias in target.get("aliases") or []:
+        lowered = str(alias).casefold()
+        if lowered in _APPLIANCE_PLUG_NOUNS and lowered not in candidates:
+            candidates.append(lowered)
+    name_lowered = str(target["name"]).casefold()
+    for noun in _APPLIANCE_PLUG_NOUNS:
+        if (
+            name_lowered.endswith(f" {noun} plug")
+            or name_lowered.endswith(f" {noun} outlet")
+        ) and noun not in candidates:
+            candidates.append(noun)
+    return candidates
+
+
+def _inject_appliance_plug(
+    home: dict[str, Any], cap_entities: list[dict[str, Any]], index: int, rng: random.Random,
+) -> tuple[dict[str, Any], str] | None:
+    area = home["sayso_entity_area"]
+    floor = home_areas(home)[1].get(area, "Main Floor")
+    taken_slugs = {e["entity_id"].split(".", 1)[1] for e in home["entities"]}
+    taken_names = {name.casefold() for entity in home["entities"] for name in names_of(entity)}
+    reserved = _reserved_names()
+    choices = [
+        entry
+        for entry in _APPLIANCE_PLUG_INJECT_NAMES
+        for _ in range(_APPLIANCE_PLUG_HEAVY_COPIES if entry[0] in _APPLIANCE_PLUG_HEAVY_NAMES else 1)
+    ]
+    rng.shuffle(choices)
+    for base, nouns in choices:
+        noun = rng.choice(nouns)
+        name = f"{area} {base}" if rng.random() < 0.5 else base
+        lowered = name.casefold()
+        if lowered in reserved or lowered in taken_names or _slug(name) in taken_slugs:
+            continue
+        if is_satellite_name(name):
+            continue
+        entity = make_entity(
+            name=name,
+            capability="switches",
+            area=area,
+            floor=floor,
+            rng=rng,
+            aliases=list(nouns),
+            features=_ENTITY_TEMPLATES["switches"][2],
+        )
+        if not _appliance_plug_phrase_unique(home["entities"], entity, noun):
+            continue
+        if names_other_device(home["entities"], entity, f"the {noun}"):
+            continue
+        home["entities"].append(entity)
+        cap_entities.append(entity)
+        return entity, f"the {noun}"
+    return None
+
+
+def _appliance_plug_spoken_target(
+    home: dict[str, Any],
+    cap_entities: list[dict[str, Any]],
+    capability: str,
+    index: int,
+    seed: int,
+    rate: float,
+) -> tuple[dict[str, Any], str] | None:
+    if rate <= 0.0 or capability != "switches" or not cap_entities:
+        return None
+    rng = random.Random(zlib.crc32(f"appliance-plug:{index}:{seed}".encode()))
+    if rng.random() >= rate:
+        return None
+    options: list[tuple[dict[str, Any], str]] = []
+    for entity in cap_entities:
+        for noun in _appliance_plug_phrase(entity):
+            phrase = f"the {noun}"
+            if _appliance_plug_phrase_unique(home["entities"], entity, noun):
+                options.append((entity, phrase))
+    if not options:
+        return _inject_appliance_plug(home, cap_entities, index, rng)
+    rng.shuffle(options)
+    return options[0]
+
+
+def _shared_word_disambig_target(
+    home: dict[str, Any],
+    cap_entities: list[dict[str, Any]],
+    capability: str,
+    operation: str,
+    index: int,
+    seed: int,
+    rate: float,
+) -> tuple[dict[str, Any], str] | None:
+    if rate <= 0.0:
+        return None
+    rng = random.Random(zlib.crc32(f"shared-word-disambig:{index}:{seed}".encode()))
+    if rng.random() >= rate:
+        return None
+    area = home["sayso_entity_area"]
+    domain = CAPABILITIES[capability].domain
+    owner_words = {
+        token
+        for owner in home.get("owners") or ()
+        for token in owner.casefold().split()
+    }
+    words_by_entity = {
+        id(entity): {
+            word
+            for text in [entity["name"], *entity.get("aliases", [])]
+            for word in text.casefold().split()
+            if len(word) > 2
+        }
+        for entity in home["entities"]
+    }
+    in_area = [
+        entity
+        for entity in cap_entities
+        if entity["area"] == area
+        and not is_satellite(entity)
+        and entities_supporting([entity], capability, operation)
+    ]
+    candidates: list[tuple[dict[str, Any], list[str], list[str]]] = []
+    for entity in in_area:
+        own = words_by_entity[id(entity)]
+        others = [other for other in home["entities"] if other is not entity]
+        shared = any(
+            other["area"] == area
+            and other["domain"] == domain
+            and own & words_by_entity[id(other)]
+            for other in others
+        )
+        if not shared:
+            continue
+        other_words = set().union(*(words_by_entity[id(other)] for other in others))
+        distinguishing = [
+            word for word in sorted(own - other_words) if word not in owner_words
+        ]
+        alias_options = [
+            alias
+            for alias in _usable_aliases(entity, home)
+            if {w for w in alias.casefold().split() if len(w) > 2}
+            and not ({w for w in alias.casefold().split() if len(w) > 2} & other_words)
+        ]
+        if distinguishing or alias_options:
+            candidates.append((entity, distinguishing, alias_options))
+    if not candidates:
+        return None
+    entity, distinguishing, alias_options = rng.choice(candidates)
+    if alias_options and rng.random() < 0.5:
+        return entity, rng.choice(alias_options)
+    if distinguishing:
+        return entity, f"the {rng.choice(distinguishing)} {_plural(domain)}"
+    return entity, rng.choice(alias_options)
+
+
 def pick_target(
     cap_entities: list[dict[str, Any]], index: int, usage: Counter[str] | None
 ) -> dict[str, Any]:
@@ -435,6 +660,11 @@ def build_scenario(
     family: str | None = None,
     bare_name_rate: float = 0.0,
     switch_spoken_as_light_rate: float = 0.0,
+    shared_word_disambig_rate: float = 0.0,
+    appliance_plug_rate: float = 0.0,
+    generic_noun_extended_rate: float = 0.0,
+    colour_vocab_extended_rate: float = 0.0,
+    lamp_alias_lamps_only: bool = False,
 ) -> dict[str, Any]:
     rng = random.Random(
         (seed << 20)
@@ -445,7 +675,9 @@ def build_scenario(
     )
     generated_home = home is None
     if home is None:
-        home = generate_home(index, home_size, rng, bare_name_rate=bare_name_rate)
+        home = generate_home(
+            index, home_size, rng, bare_name_rate=bare_name_rate, lamp_alias_lamps_only=lamp_alias_lamps_only,
+        )
     if family == "datetime":
         scenario: dict[str, Any] = {
             "scenario_index": index,
@@ -539,15 +771,37 @@ def build_scenario(
         if usable:
             cap_entities = usable
     generic = None
-    if generated_home and robustness == "ordinary" and family in {None, "ordinary"} and cap_entities:
-        generic = _generic_contrast_target(home, cap_entities, capability, operation, index, seed)
+    shared_word = None
+    if generated_home and robustness == "ordinary" and family in {None, "ordinary", "settings"} and cap_entities:
+        generic = _generic_contrast_target(
+            home, cap_entities, capability, operation, index, seed, generic_noun_extended_rate
+        )
+        if generic is None and targeting == "individual":
+            shared_word = _shared_word_disambig_target(
+                home, cap_entities, capability, operation, index, seed, shared_word_disambig_rate
+            )
     spoken_as_light = None
-    if spoken_steer and generic is None:
+    if spoken_steer and generic is None and shared_word is None:
         spoken_as_light = _switch_spoken_as_light(home, cap_entities, index, seed)
+    appliance = None
+    if (
+        generated_home
+        and robustness in {"ordinary", "multi_action"}
+        and family in {None, "ordinary"}
+    ):
+        appliance = _appliance_plug_spoken_target(
+            home, cap_entities, capability, index, seed, appliance_plug_rate
+        )
+    if appliance is not None and robustness == "ordinary":
+        targeting = "individual"
     if generic is not None:
         target_entity = generic[0]
+    elif shared_word is not None:
+        target_entity = shared_word[0]
     elif spoken_as_light is not None:
         target_entity = spoken_as_light[0]
+    elif appliance is not None:
+        target_entity = appliance[0]
     else:
         target_entity = pick_target(cap_entities, index, target_usage) if cap_entities else None
     scenario: dict[str, Any] = {
@@ -580,8 +834,16 @@ def build_scenario(
     }
     if generic is not None:
         scenario["spoken_targets"] = {generic[0]["name"]: generic[1]}
+        if _is_generic_noun_extended(capability, operation):
+            scenario["variant_tag"] = "generic_noun_v2"
+    if shared_word is not None:
+        scenario["spoken_targets"] = {shared_word[0]["name"]: shared_word[1]}
     if spoken_as_light is not None:
         scenario["spoken_targets"] = {spoken_as_light[0]["name"]: spoken_as_light[1]}
+    if appliance is not None:
+        scenario["spoken_targets"] = {appliance[0]["name"]: appliance[1]}
+        if target_entity is appliance[0]:
+            scenario["variant_tag"] = "appliance_v7"
     if robustness == "exclusion" and len(cap_entities) >= 2:
         in_area = [e for e in cap_entities if e["area"] == home["sayso_entity_area"]]
         if len(in_area) >= 3 and rng.random() < 0.6:
@@ -605,6 +867,9 @@ def build_scenario(
             scenario["target_entities"] = [target_entity, rng.choice(others)] if others else cap_entities[:2]
         scenario["targeting"] = "multiple"
     scenario["expected"] = gold_from_scenario(scenario, rng)
+    colour = _colour_vocab_extended_colour(capability, operation, index, seed, colour_vocab_extended_rate)
+    if colour is not None and _set_expected_light_colour(scenario["expected"], colour):
+        scenario["variant_tag"] = "colour_v3"
     if robustness == "alias_distractor" and target_entity:
         siblings = [
             entity
