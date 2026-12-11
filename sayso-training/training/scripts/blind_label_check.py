@@ -61,6 +61,47 @@ def is_anthropic_url(url: str) -> bool:
     )
 
 
+COMPOSITION_KEYS = ("anyOf", "oneOf", "allOf")
+ROOT_DEF = "anthropic_root"
+
+
+def anthropic_parameters(schema: dict[str, Any]) -> dict[str, Any]:
+    moved = {key: schema[key] for key in (*COMPOSITION_KEYS, "$ref") if key in schema}
+    if not any(key in moved for key in COMPOSITION_KEYS):
+        return schema
+    existing = schema.get("$defs")
+    existing_defs = existing if isinstance(existing, dict) else {}
+    name = ROOT_DEF
+    suffix = 1
+    while name in existing_defs:
+        suffix += 1
+        name = f"{ROOT_DEF}_{suffix}"
+    root = {key: value for key, value in schema.items() if key not in moved}
+    root["$defs"] = {**existing_defs, name: moved}
+    root["$ref"] = f"#/$defs/{name}"
+    return root
+
+
+def anthropic_tools(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    converted: list[dict[str, Any]] = []
+    for tool in tools:
+        function = tool.get("function") if isinstance(tool, dict) else None
+        parameters = function.get("parameters") if isinstance(function, dict) else None
+        if (
+            not isinstance(function, dict)
+            or not isinstance(parameters, dict)
+            or not any(key in parameters for key in COMPOSITION_KEYS)
+        ):
+            converted.append(tool)
+            continue
+        converted_tool = dict(tool)
+        converted_function = dict(function)
+        converted_function["parameters"] = anthropic_parameters(parameters)
+        converted_tool["function"] = converted_function
+        converted.append(converted_tool)
+    return converted
+
+
 def sample_rows(path: str, count: int, seed: int) -> list[tuple[int, dict[str, Any]]]:
     rng = random.Random(seed)
     reservoir: list[tuple[int, str]] = []
@@ -213,7 +254,7 @@ def http_complete(
         max_tokens = ANTHROPIC_MAX_TOKENS
     body["messages"] = messages
     if tools:
-        body["tools"] = tools
+        body["tools"] = anthropic_tools(tools) if anthropic else tools
     if max_tokens:
         body["max_tokens"] = max_tokens
     request = urllib.request.Request(
