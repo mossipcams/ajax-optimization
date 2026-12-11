@@ -6,8 +6,6 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
-from sayso_contract import area_context as _area_context
-
 from .schema import (
     CHATML_TOOL_CALL_MARKERS,
     TrainingExample,
@@ -120,7 +118,12 @@ def _message_for_template(message: dict[str, Any]) -> dict[str, Any]:
     return entry
 
 
-tools_before_area_messages = _area_context.tools_before_area_messages
+def __getattr__(name: str):
+    if name == "tools_before_area_messages":
+        from sayso_contract import area_context
+
+        return area_context.tools_before_area_messages
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def assert_no_chatml_tool_call_markers(text: str, *, field: str) -> None:
@@ -134,6 +137,8 @@ def render_supervised_turn(
     *,
     model_name: str | None = None,
 ) -> dict[str, str]:
+    from sayso_contract import area_context
+
     messages = row.get("messages") or []
     message = messages[supervised_index]
     if message.get("role") != "assistant" or not message.get("train_on_turn"):
@@ -142,7 +147,7 @@ def render_supervised_turn(
     tokenizer = _tokenizer(model_name or default_chat_template_model())
     tools = _openai_tools_for_template(row.get("tools") or [])
     prefix = [_message_for_template(item) for item in messages[:supervised_index]]
-    moved = tools_before_area_messages(prefix, tools)
+    moved = area_context.tools_before_area_messages(prefix, tools)
     if moved is not prefix:
         prefix, tools = moved, []
     target = _message_for_template(message)
