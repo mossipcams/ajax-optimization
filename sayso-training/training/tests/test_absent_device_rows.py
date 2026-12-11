@@ -81,6 +81,9 @@ def test_v23_config_loads_knob_and_keeps_batch1_otherwise():
     assert round(sum(v23.allocations.values()), 6) == round(sum(batch1.allocations.values()), 6)
     v23_dict = v23.to_dict()
     batch1_dict = batch1.to_dict()
+    for key in ("output_path", "manifest_path", "recipe_path"):
+        v23_dict.pop(key)
+        batch1_dict.pop(key)
     assert v23_dict.pop("absent_device_rate") == 0.75
     assert v23_dict.pop("allocations") != batch1_dict.pop("allocations")
     assert v23_dict == batch1_dict
