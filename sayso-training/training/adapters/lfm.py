@@ -6,6 +6,8 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
+from sayso_contract import area_context as _area_context
+
 from .schema import (
     CHATML_TOOL_CALL_MARKERS,
     TrainingExample,
@@ -118,25 +120,7 @@ def _message_for_template(message: dict[str, Any]) -> dict[str, Any]:
     return entry
 
 
-_AREA_BLOCK_MARKER = "\nArea context:\n"
-
-
-# ponytail: mirror of SaySo custom_components/sayso/area_context.py:tools_before_area_messages
-# (1.17.0, 382623c); import it instead once vendor/SaySo is bumped past that commit.
-def tools_before_area_messages(
-    messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None
-) -> list[dict[str, Any]]:
-    """Put the tool list before the area block, as the embedded runtime prompts the model."""
-    if not tools or not messages or messages[0].get("role") != "system":
-        return messages
-    content = messages[0].get("content") or ""
-    index = content.rfind(_AREA_BLOCK_MARKER)
-    if index < 0:
-        return messages
-    head, block = content[:index], content[index + 1 :]
-    rendered = ", ".join(json.dumps(tool, ensure_ascii=False) for tool in tools)
-    content = f"{head}\nList of tools: [{rendered}]\n{block}"
-    return [{**messages[0], "content": content}, *messages[1:]]
+tools_before_area_messages = _area_context.tools_before_area_messages
 
 
 def assert_no_chatml_tool_call_markers(text: str, *, field: str) -> None:
