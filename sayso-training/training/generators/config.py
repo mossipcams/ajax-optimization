@@ -63,6 +63,7 @@ class GeneratorConfig:
     colour_vocab_extended_rate: float = 0.0
     lamp_alias_lamps_only: bool = False
     absent_device_rate: float = 0.0
+    absent_device_type_share: float = 0.0
     unique_reference_rate: float = 0.0
     prefix_named_timer_rate: float = 0.0
     area_distribution_path: Path | None = None
@@ -102,6 +103,7 @@ class GeneratorConfig:
             "appliance_plug_rate",
             "generic_noun_extended_rate",
             "colour_vocab_extended_rate",
+            "absent_device_type_share",
             "unique_reference_rate",
             "prefix_named_timer_rate",
             "stt_log_rate",
@@ -241,6 +243,7 @@ class GeneratorConfig:
             colour_vocab_extended_rate=float(gen.get("colour_vocab_extended_rate", 0.0)),
             lamp_alias_lamps_only=bool(gen.get("lamp_alias_lamps_only", False)),
             absent_device_rate=float(gen.get("absent_device_rate", 0.0)),
+            absent_device_type_share=float(gen.get("absent_device_type_share", 0.0)),
             unique_reference_rate=float(gen.get("unique_reference_rate", 0.0)),
             prefix_named_timer_rate=float(gen.get("prefix_named_timer_rate", 0.0)),
             area_distribution_path=area_distribution_path,
@@ -319,6 +322,8 @@ class GeneratorConfig:
             data["lamp_alias_lamps_only"] = True
         if self.absent_device_rate:
             data["absent_device_rate"] = self.absent_device_rate
+        if self.absent_device_type_share:
+            data["absent_device_type_share"] = self.absent_device_type_share
         if self.unique_reference_rate:
             data["unique_reference_rate"] = self.unique_reference_rate
         if self.prefix_named_timer_rate:

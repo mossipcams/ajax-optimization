@@ -87,6 +87,7 @@ generation:
   appliance_plug_rate: 1.0
   colour_vocab_extended_rate: 0.7
   absent_device_rate: 0.75
+  absent_device_type_share: 0.5
   unique_reference_rate: 0.29
   prefix_named_timer_rate: 0.41
 

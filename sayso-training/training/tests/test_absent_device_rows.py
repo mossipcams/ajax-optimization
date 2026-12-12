@@ -76,6 +76,8 @@ def test_v23_config_loads_knob_and_keeps_batch1_otherwise():
     assert v23.prompt_format == "compact_area"
     assert v23.absent_device_rate == 0.75
     assert batch1.absent_device_rate == 0.0
+    assert v23.absent_device_type_share == 0.5
+    assert batch1.absent_device_type_share == 0.0
     assert v23.allocations["absence"] == 0.04
     assert batch1.allocations["absence"] == 0.01
     assert v23.allocations["ordinary"] == 0.555
@@ -86,6 +88,7 @@ def test_v23_config_loads_knob_and_keeps_batch1_otherwise():
         v23_dict.pop(key)
         batch1_dict.pop(key)
     assert v23_dict.pop("absent_device_rate") == 0.75
+    assert v23_dict.pop("absent_device_type_share") == 0.5
     assert v23_dict.pop("unique_reference_rate") == 0.29
     assert v23_dict.pop("prefix_named_timer_rate") == 0.41
     assert v23_dict.pop("allocations") != batch1_dict.pop("allocations")

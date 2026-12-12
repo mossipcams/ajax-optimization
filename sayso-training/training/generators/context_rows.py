@@ -882,6 +882,56 @@ def _absent_device_utterance(
     return f"turn_{state}", rng.choice(_ABSENT_DEVICE_ON_OFF).format(name=name, state=state)
 
 
+ABSENT_DEVICE_TYPE_ROOM_SHARE = 0.35
+_ABSENT_DEVICE_TYPE_NEAR_MISS = ("fans", "switches", "vacuums", "climate")
+_ABSENT_DEVICE_TYPE_GROUPS: tuple[tuple[tuple[str, ...], str, tuple[tuple[str, str], ...]], ...] = (
+    (
+        ("up and over door", "sliding gate", "front gate", "side gate",
+         "loft hatch", "shed hatch", "cellar hatch", "roof hatch"),
+        "covers",
+        (("open", "open"), ("close", "close")),
+    ),
+    (
+        ("sprinklers", "irrigation system", "pool pump", "washing machine", "tumble dryer",
+         "sous vide", "robot pool cleaner", "ice maker", "pet feeder", "sump pump", "water pump",
+         "air compressor", "dehumidifier", "leaf blower"),
+        "switches",
+        (("start", "turn_on"), ("run", "turn_on"), ("stop", "turn_off")),
+    ),
+    (
+        ("hot tub", "towel warmer", "electric blanket", "humidifier", "security camera", "doorbell",
+         "bidet", "hob", "record player", "grill", "electric fence", "smoke alarm", "wine cooler",
+         "sauna"),
+        "switches",
+        (("turn on", "turn_on"), ("switch on", "turn_on"), ("power on", "turn_on"),
+         ("turn off", "turn_off"), ("switch off", "turn_off")),
+    ),
+)
+_ABSENT_DEVICE_TYPE_TEMPLATES = (
+    "{verb} the {name}",
+    "could you {verb} the {name}?",
+    "please {verb} the {name}",
+)
+
+
+def _absent_device_type_target(
+    home: dict[str, Any], rng: random.Random
+) -> tuple[str, str | None, str, str, bool, str]:
+    present = {entity["capability"] for entity in home["entities"]}
+    nouns, capability, actions = rng.choice(_ABSENT_DEVICE_TYPE_GROUPS)
+    noun = rng.choice(nouns)
+    verb, operation = rng.choice(actions)
+    area = None
+    if rng.random() < ABSENT_DEVICE_TYPE_ROOM_SHARE:
+        noun_words = set(noun.split())
+        areas = [a for a in _AREAS if not set(a.casefold().split()) & noun_words]
+        area = rng.choice(areas)
+    name = f"{area} {noun}" if area else noun
+    near_miss = bool(present & set(_ABSENT_DEVICE_TYPE_NEAR_MISS))
+    utterance = rng.choice(_ABSENT_DEVICE_TYPE_TEMPLATES).format(verb=verb, name=name)
+    return name, area, capability, operation, near_miss, utterance
+
+
 def absent_device_row(
     slot: dict[str, Any],
     config: GeneratorConfig,
@@ -900,11 +950,14 @@ def absent_device_row(
         real_shape_rate=config.real_shape_rate,
         lamp_alias_lamps_only=config.lamp_alias_lamps_only,
     )
-    target = _absent_device_target(home, rng)
-    if target is None:
-        return None, "absent_device_name_taken"
-    name, area, capability, near_miss = target
-    operation, utterance = _absent_device_utterance(name, capability, rng)
+    if config.absent_device_type_share and rng.random() < config.absent_device_type_share:
+        name, area, capability, operation, near_miss, utterance = _absent_device_type_target(home, rng)
+    else:
+        target = _absent_device_target(home, rng)
+        if target is None:
+            return None, "absent_device_name_taken"
+        name, area, capability, near_miss = target
+        operation, utterance = _absent_device_utterance(name, capability, rng)
     semantic_id = f"absent_device_{slot['index']}"
     spec = {
         "candidate_id": semantic_id,
