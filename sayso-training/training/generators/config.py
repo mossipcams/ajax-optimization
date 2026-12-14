@@ -65,6 +65,7 @@ class GeneratorConfig:
     absent_device_rate: float = 0.0
     absent_device_type_share: float = 0.0
     unique_reference_rate: float = 0.0
+    alias_shared_head_rate: float = 0.0
     prefix_named_timer_rate: float = 0.0
     area_distribution_path: Path | None = None
     min_positive_per_operation: int = 1
@@ -105,6 +106,7 @@ class GeneratorConfig:
             "colour_vocab_extended_rate",
             "absent_device_type_share",
             "unique_reference_rate",
+            "alias_shared_head_rate",
             "prefix_named_timer_rate",
             "stt_log_rate",
             "min_behavior_share",
@@ -245,6 +247,7 @@ class GeneratorConfig:
             absent_device_rate=float(gen.get("absent_device_rate", 0.0)),
             absent_device_type_share=float(gen.get("absent_device_type_share", 0.0)),
             unique_reference_rate=float(gen.get("unique_reference_rate", 0.0)),
+            alias_shared_head_rate=float(gen.get("alias_shared_head_rate", 0.0)),
             prefix_named_timer_rate=float(gen.get("prefix_named_timer_rate", 0.0)),
             area_distribution_path=area_distribution_path,
             recipe_count=int(raw.get("count", 0)),
@@ -326,6 +329,8 @@ class GeneratorConfig:
             data["absent_device_type_share"] = self.absent_device_type_share
         if self.unique_reference_rate:
             data["unique_reference_rate"] = self.unique_reference_rate
+        if self.alias_shared_head_rate:
+            data["alias_shared_head_rate"] = self.alias_shared_head_rate
         if self.prefix_named_timer_rate:
             data["prefix_named_timer_rate"] = self.prefix_named_timer_rate
         if self.ordinary_ops:

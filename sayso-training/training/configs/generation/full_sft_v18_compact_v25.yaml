@@ -1,4 +1,4 @@
-# Full fine-tune corpus v25: full_sft_v18_compact_v23 (which carries v24's absent_device_type_share) with the area mix moved to area_distribution_v2.json. duplicate_name_clarification is replaced by a variant whose lamp-word entities are all outside the satellite area (so clarify stays correct), generic_noun_in_satellite_area adds bare-noun rows (lamp, fan, plug, speaker; turn on, turn off and 'did I leave the fan on' status questions) whose only match in the satellite area gets a name-only call, and implicit_satellite_area_turn_on adds HassTurnOn rows for the satellite area's lights. The total area share is unchanged from v1.
+# Full fine-tune corpus v25: full_sft_v18_compact_v23 (which carries v24's absent_device_type_share) with the area mix moved to area_distribution_v2.json. duplicate_name_clarification is replaced by a variant whose lamp-word entities are all outside the satellite area (so clarify stays correct), generic_noun_in_satellite_area adds bare-noun rows (lamp, fan, plug, speaker; turn on, turn off and 'did I leave the fan on' status questions) whose only match in the satellite area gets a name-only call, and implicit_satellite_area_turn_on adds HassTurnOn rows for the satellite area's lights. The total area share is unchanged from v1. alias_shared_head_rate gives most unique-reference alias rows a unique '<word> light' alias on a lamp-named target whose same-area light sibling keeps the word 'light', so dim/set rows act on the alias target instead of clarifying.
 version: 1
 count: 40000
 seed: 20261118
@@ -89,6 +89,7 @@ generation:
   absent_device_rate: 0.75
   absent_device_type_share: 0.5
   unique_reference_rate: 0.29
+  alias_shared_head_rate: 0.75
   prefix_named_timer_rate: 0.41
 
 wording_pile:

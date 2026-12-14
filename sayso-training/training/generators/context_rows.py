@@ -1022,6 +1022,10 @@ _UNIQUE_REFERENCE_LAMP_NAMES = tuple(dict.fromkeys(
 _UNIQUE_REFERENCE_NOUNS = tuple(dict.fromkeys(
     name for values in _ROOM_LIGHTS.values() for name in values if "lamp" not in name.casefold()
 ))
+_UNIQUE_REFERENCE_LIGHT_NOUNS = tuple(dict.fromkeys(
+    name for values in _ROOM_LIGHTS.values() for name in values
+    if {word.casefold() for word in name.split()} & {"light", "lights"}
+))
 
 
 def is_unique_reference_slot(slot: dict[str, Any], config: GeneratorConfig) -> bool:
@@ -1033,7 +1037,9 @@ def is_unique_reference_slot(slot: dict[str, Any], config: GeneratorConfig) -> b
     return rng.random() < config.unique_reference_rate
 
 
-def _unique_reference_plan(home: dict[str, Any], kind: str, rng: random.Random) -> tuple[str, str] | None:
+def _unique_reference_plan(
+    home: dict[str, Any], kind: str, rng: random.Random, shared_head_rate: float = 0.0
+) -> tuple[str, str] | None:
     area = rng.choice(home["areas"])
     floor = home["area_floors"][area]
     home["entities"] = [
@@ -1051,8 +1057,12 @@ def _unique_reference_plan(home: dict[str, Any], kind: str, rng: random.Random) 
         reference = f"{area.casefold()} lamp"
     elif kind == "alias":
         name = f"{area} {rng.choice(_UNIQUE_REFERENCE_LAMP_NAMES)}"
-        sibling = f"{area} {modifier} {noun}"
-        alias = f"{modifier.casefold()} lamp"
+        if shared_head_rate and rng.random() < shared_head_rate:
+            sibling = f"{area} {rng.choice(_UNIQUE_REFERENCE_LIGHT_NOUNS)}"
+            alias = f"{modifier.casefold()} light"
+        else:
+            sibling = f"{area} {modifier} {noun}"
+            alias = f"{modifier.casefold()} lamp"
         reference = alias
     else:
         name = f"{area} {modifier} {noun}"
@@ -1094,7 +1104,7 @@ def unique_reference_row(
         lamp_alias_lamps_only=config.lamp_alias_lamps_only,
     )
     kind = UNIQUE_REFERENCE_KINDS[slot["index"] % len(UNIQUE_REFERENCE_KINDS)]
-    plan = _unique_reference_plan(home, kind, rng)
+    plan = _unique_reference_plan(home, kind, rng, shared_head_rate=config.alias_shared_head_rate)
     if plan is None:
         return None, "unique_reference_name_taken"
     name, reference = plan
