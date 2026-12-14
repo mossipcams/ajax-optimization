@@ -729,6 +729,45 @@ def floor_thermostat_name(floor: str, rng: random.Random, taken: set[str]) -> st
     return name
 
 
+
+FLOOR_WORD_NAME_RATE = 0.0
+
+_FLOOR_NAME_VARIANTS = ({"Main Floor": "Downstairs"}, {"Main Floor": "Ground Floor"})
+
+_FLOOR_WORD_NOUNS = {"vacuums": ("Vacuum", "Robot Vacuum"), "fans": ("Fan",)}
+
+
+def set_floor_word_name_rate(rate: float) -> None:
+    global FLOOR_WORD_NAME_RATE
+    FLOOR_WORD_NAME_RATE = rate
+
+
+def _floor_word_type(entity: dict[str, Any]) -> str | None:
+    if entity["capability"] == "media_players":
+        return "speakers" if entity.get("device_class") == "speaker" else None
+    return entity["capability"] if entity["capability"] in _FLOOR_WORD_NOUNS else None
+
+
+def apply_floor_word_names(entities: list[dict[str, Any]], rng: random.Random, taken: set[str]) -> None:
+    by_type: dict[str, list[dict[str, Any]]] = {}
+    for entity in entities:
+        kind = _floor_word_type(entity)
+        if kind:
+            by_type.setdefault(kind, []).append(entity)
+    for kind in ("vacuums", "fans", "speakers"):
+        if len(by_type.get(kind, ())) != 1 or rng.random() >= FLOOR_WORD_NAME_RATE:
+            continue
+        entity = by_type[kind][0]
+        nouns = list(_FLOOR_WORD_NOUNS.get(kind, ("Speaker",)))
+        rng.shuffle(nouns)
+        for noun in nouns:
+            name = f"{entity['floor']} {noun}"
+            if _slug(name) in taken or name.casefold() in _reserved_names():
+                continue
+            taken.add(_slug(name))
+            _real_shape_rename(entity, name)
+            break
+
 def _slug(name: str) -> str:
     return "".join(char.casefold() if char.isalnum() else "_" for char in name).strip("_")
 
@@ -1196,6 +1235,10 @@ def generate_home(
     used_nicknames: set[str] = set()
     fresh_rng = random.Random(f"fresh-words:{index}:{size}")
     floor_rng = random.Random(f"floor-thermostat:{index}:{size}")
+    floor_word_rng = random.Random(f"floor-word-names:{index}:{size}")
+    if FLOOR_WORD_NAME_RATE > 0 and not holdout and floor_word_rng.random() < FLOOR_WORD_NAME_RATE:
+        variant = floor_word_rng.choice(_FLOOR_NAME_VARIANTS)
+        floors = {area: variant.get(floor, floor) for area, floor in floors.items()}
     for slot, capability in enumerate(capabilities):
         area = rng.choice(device_areas(capability, rooms, holdout=holdout))
         name = _random_entity_name(
@@ -1349,6 +1392,8 @@ def generate_home(
                     _real_shape_rename(model, new_name, f"{model_area} {model_noun}")
                     break
 
+    if FLOOR_WORD_NAME_RATE > 0 and not holdout:
+        apply_floor_word_names(entities, floor_word_rng, taken)
     apply_suffix_aliases(entities, random.Random(f"suffix-listing:{index}:{size}"))
     remove_canonical_alias_collisions(entities, avoid_eval_names=True)
     area = sayso_entity_area or entities[index % len(entities)]["area"]

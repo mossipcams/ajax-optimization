@@ -56,6 +56,7 @@ class GeneratorConfig:
     discrimination_rate: float = 0.0
     bare_name_rate: float = 0.0
     real_shape_rate: float = 0.0
+    floor_word_name_rate: float = 0.0
     switch_spoken_as_light_rate: float = 0.0
     shared_word_disambig_rate: float = 0.0
     appliance_plug_rate: float = 0.0
@@ -99,6 +100,7 @@ class GeneratorConfig:
             "discrimination_rate",
             "bare_name_rate",
             "real_shape_rate",
+            "floor_word_name_rate",
             "switch_spoken_as_light_rate",
             "shared_word_disambig_rate",
             "appliance_plug_rate",
@@ -142,6 +144,9 @@ class GeneratorConfig:
             if not 0.0 <= share <= 1.0:
                 raise ValueError(f"wording_pile.share must be within [0, 1], got {share}")
             set_wording_pile(self.wording_pile)
+        from generators.homes import set_floor_word_name_rate
+
+        set_floor_word_name_rate(self.floor_word_name_rate)
 
     def scaled_floor(self, floor: int) -> int:
         if floor > 0 and self.recipe_count and 0 < self.count < self.recipe_count:
@@ -238,6 +243,7 @@ class GeneratorConfig:
             discrimination_rate=float(raw.get("discrimination", {}).get("rate", 0.0)),
             bare_name_rate=float(gen.get("bare_name_rate", 0.0)),
             real_shape_rate=float(gen.get("real_shape_rate", 0.0)),
+            floor_word_name_rate=float(gen.get("floor_word_name_rate", 0.0)),
             switch_spoken_as_light_rate=float(raw.get("switch_spoken_as_light", {}).get("rate", 0.0)),
             shared_word_disambig_rate=float(gen.get("shared_word_disambig_rate", 0.0)),
             appliance_plug_rate=float(gen.get("appliance_plug_rate", 0.0)),
@@ -329,6 +335,8 @@ class GeneratorConfig:
             data["absent_device_type_share"] = self.absent_device_type_share
         if self.unique_reference_rate:
             data["unique_reference_rate"] = self.unique_reference_rate
+        if self.floor_word_name_rate:
+            data["floor_word_name_rate"] = self.floor_word_name_rate
         if self.alias_shared_head_rate:
             data["alias_shared_head_rate"] = self.alias_shared_head_rate
         if self.prefix_named_timer_rate:
