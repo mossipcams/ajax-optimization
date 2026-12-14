@@ -67,6 +67,7 @@ class GeneratorConfig:
     absent_device_type_share: float = 0.0
     unique_reference_rate: float = 0.0
     alias_shared_head_rate: float = 0.0
+    clean_area_elsewhere_rate: float = 0.0
     prefix_named_timer_rate: float = 0.0
     area_distribution_path: Path | None = None
     min_positive_per_operation: int = 1
@@ -109,6 +110,7 @@ class GeneratorConfig:
             "absent_device_type_share",
             "unique_reference_rate",
             "alias_shared_head_rate",
+            "clean_area_elsewhere_rate",
             "prefix_named_timer_rate",
             "stt_log_rate",
             "min_behavior_share",
@@ -147,6 +149,9 @@ class GeneratorConfig:
         from generators.homes import set_floor_word_name_rate
 
         set_floor_word_name_rate(self.floor_word_name_rate)
+        from generators.gold import set_clean_area_elsewhere_rate
+
+        set_clean_area_elsewhere_rate(self.clean_area_elsewhere_rate)
 
     def scaled_floor(self, floor: int) -> int:
         if floor > 0 and self.recipe_count and 0 < self.count < self.recipe_count:
@@ -254,6 +259,7 @@ class GeneratorConfig:
             absent_device_type_share=float(gen.get("absent_device_type_share", 0.0)),
             unique_reference_rate=float(gen.get("unique_reference_rate", 0.0)),
             alias_shared_head_rate=float(gen.get("alias_shared_head_rate", 0.0)),
+            clean_area_elsewhere_rate=float(gen.get("clean_area_elsewhere_rate", 0.0)),
             prefix_named_timer_rate=float(gen.get("prefix_named_timer_rate", 0.0)),
             area_distribution_path=area_distribution_path,
             recipe_count=int(raw.get("count", 0)),
@@ -339,6 +345,8 @@ class GeneratorConfig:
             data["floor_word_name_rate"] = self.floor_word_name_rate
         if self.alias_shared_head_rate:
             data["alias_shared_head_rate"] = self.alias_shared_head_rate
+        if self.clean_area_elsewhere_rate:
+            data["clean_area_elsewhere_rate"] = self.clean_area_elsewhere_rate
         if self.prefix_named_timer_rate:
             data["prefix_named_timer_rate"] = self.prefix_named_timer_rate
         if self.ordinary_ops:

@@ -272,6 +272,14 @@ def request_seed_from_spec(spec: dict[str, Any]) -> str:
                 provenance.append({"source": "sayso_fallback", "intent": call["name"]})
             phrases.append(routine)
             continue
+        elsewhere = _vacuum_clean_elsewhere_phrasing(
+            spec, call, str(target), f"{seed_key}:{index}"
+        )
+        if elsewhere is not None:
+            if provenance is not None:
+                provenance.append({"source": "sayso_fallback", "intent": call["name"]})
+            phrases.append(elsewhere)
+            continue
         phrases.append(_phrase_for_call(str(target), _lock_phrasing(_phrasing_device_class(call, spec), spec), f"{seed_key}:{index}", provenance,
                                         half_durations=half_durations))
     seed = " and ".join(phrases)
@@ -449,6 +457,13 @@ _VACUUM_CLEAN_AREA = (
     "clean the {area} with {0}", "tell {0} to vacuum the {area}", "tell {0} to clean the {area}",
     "have {0} clean the {area}", "have {0} vacuum the {area}", "get {0} to clean the {area}",
     "send {0} to clean the {area}", "make {0} vacuum the {area}", "have {0} go clean the {area}",
+)
+
+_VACUUM_CLEAN_SATELLITE_REFERENT = (
+    "tell {0} to vacuum in here",
+    "have {0} vacuum in here",
+    "can you get {0} to vacuum in here",
+    "send {0} to vacuum this room",
 )
 
 _ROUTINE_ACTIONS = ("run my {0} routine", "start the {0} routine", "run the routine called {0}", "go ahead and kick off {0}", "turn on my {0} routine")
@@ -637,6 +652,21 @@ def _satellite_contrast_clause(spec: dict[str, Any], excluded: list[str]) -> str
     if excluded[0] in satellites and target and target not in satellites:
         return ", not you"
     return None
+
+
+def _vacuum_clean_elsewhere_phrasing(
+    spec: dict[str, Any], call: dict[str, Any], target: str, seed: str
+) -> str | None:
+    if not spec.get("vacuum_clean_elsewhere") or call.get("name") != "HassVacuumCleanArea":
+        return None
+    arguments = call.get("arguments") or {}
+    area = arguments.get("area")
+    if not isinstance(area, str) or not target:
+        return None
+    rng = random.Random(zlib.crc32(f"vacuum-clean-elsewhere:{seed}".encode()))
+    if spec.get("vacuum_clean_satellite_phrase"):
+        return rng.choice(_VACUUM_CLEAN_SATELLITE_REFERENT).format(target)
+    return rng.choice(_VACUUM_CLEAN_AREA).format(target, area=area)
 
 
 def _vacuum_paraphrase(target: str, call: dict[str, Any], seed: str) -> str | None:

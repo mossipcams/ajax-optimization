@@ -18,6 +18,90 @@ from generators.homes import entities_in_area, entities_of_capability
 from generators.coverage import bare_tool_name
 from generators.tools import build_call_for_operation, build_get_datetime
 
+CLEAN_AREA_ELSEWHERE_RATE = 0.0
+
+
+def set_clean_area_elsewhere_rate(rate: float) -> None:
+    global CLEAN_AREA_ELSEWHERE_RATE
+    if not 0.0 <= rate <= 1.0:
+        raise ValueError(f"clean_area_elsewhere_rate must be within [0, 1], got {rate}")
+    CLEAN_AREA_ELSEWHERE_RATE = rate
+
+
+def _home_area_names(home: dict[str, Any]) -> list[str]:
+    seen: set[str] = set()
+    ordered: list[str] = []
+    for area in home.get("areas") or []:
+        if not area or area == "Unassigned":
+            continue
+        fold = area.casefold()
+        if fold in seen:
+            continue
+        seen.add(fold)
+        ordered.append(area)
+    for entity in home.get("entities") or []:
+        area = entity.get("area")
+        if not area or area == "Unassigned":
+            continue
+        fold = area.casefold()
+        if fold in seen:
+            continue
+        seen.add(fold)
+        ordered.append(area)
+    return ordered
+
+
+def _vacuum_clean_referent(entity: dict[str, Any], rng: random.Random) -> str:
+    area_fold = entity["area"].casefold()
+    aliases = [
+        alias
+        for alias in names_of(entity)
+        if alias != entity["name"] and area_fold not in alias.casefold()
+    ]
+    if aliases:
+        return rng.choice(aliases)
+    for alias in names_of(entity):
+        if area_fold not in alias.casefold():
+            return alias
+    return entity["name"]
+
+
+def _apply_vacuum_clean_elsewhere(
+    scenario: dict[str, Any],
+    entity: dict[str, Any],
+    expected: dict[str, Any],
+    rng: random.Random,
+) -> dict[str, Any]:
+    if (
+        CLEAN_AREA_ELSEWHERE_RATE <= 0
+        or scenario.get("capability") != "vacuums"
+        or scenario.get("operation") != "clean_area"
+        or expected.get("kind") != "action"
+    ):
+        return expected
+    calls = expected.get("calls") or []
+    if len(calls) != 1 or calls[0].get("name") != "HassVacuumCleanArea":
+        return expected
+    if rng.random() >= CLEAN_AREA_ELSEWHERE_RATE:
+        return expected
+    home = scenario["home"]
+    candidates = [
+        area
+        for area in _home_area_names(home)
+        if area.casefold() != entity["area"].casefold()
+    ]
+    if not candidates:
+        return expected
+    cleaned = rng.choice(candidates)
+    calls[0]["arguments"]["area"] = cleaned
+    scenario["vacuum_clean_elsewhere"] = True
+    referent = _vacuum_clean_referent(entity, rng)
+    scenario["spoken_targets"] = {**scenario.get("spoken_targets", {}), entity["name"]: referent}
+    satellite = home.get("sayso_entity_area")
+    if satellite and cleaned == satellite and rng.random() < 0.4:
+        scenario["vacuum_clean_satellite_phrase"] = True
+    return expected
+
 
 def expected_action(
     entity: dict[str, Any],
@@ -191,7 +275,8 @@ def gold_from_scenario(scenario: dict[str, Any], rng: random.Random) -> dict[str
                 unavailable={"area": area.casefold(), "type": _type_label(capability)},
             )
         if len(matches) == 1:
-            return expected_action(matches[0], operation, rng)
+            expected = expected_action(matches[0], operation, rng)
+            return _apply_vacuum_clean_elsewhere(scenario, matches[0], expected, rng)
         call = build_call_for_operation(None, capability, operation, rng, area=area)
         return {"kind": "action", "calls": [call]}
 
@@ -237,7 +322,8 @@ def gold_from_scenario(scenario: dict[str, Any], rng: random.Random) -> dict[str
     entity = _pick_entity(scenario, rng)
     if entity is None:
         return expected_no_action("clarify")
-    return expected_action(entity, operation, rng)
+    expected = expected_action(entity, operation, rng)
+    return _apply_vacuum_clean_elsewhere(scenario, entity, expected, rng)
 
 
 def _expected_area_status(scenario: dict[str, Any]) -> dict[str, Any] | None:
