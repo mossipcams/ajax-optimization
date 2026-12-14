@@ -796,7 +796,7 @@ def _target_consistency_reason(row: dict[str, Any]) -> str | None:
         if not entries:
             return "unknown_canonical_entity"
         area = arguments.get("area")
-        if isinstance(area, str):
+        if isinstance(area, str) and bare != "HassVacuumCleanArea":
             entries = [entry for entry in entries if area.casefold() in {a.casefold() for a in entry["areas"]}]
             if not entries:
                 return "target_outside_area"
