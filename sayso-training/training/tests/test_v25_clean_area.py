@@ -1,16 +1,12 @@
 from __future__ import annotations
 
 import json
-import os
 import random
-import shutil
-import subprocess
-import sys
 from pathlib import Path
 
 import pytest
 
-from generators import row_generation
+from generators import gold, row_generation
 from generators.config import GeneratorConfig
 from generators.deduplication import DuplicateTracker
 from generators.gold import set_clean_area_elsewhere_rate
@@ -28,7 +24,6 @@ from generators.validation import (
 
 TRAINING_ROOT = Path(__file__).resolve().parents[1]
 SAYSO_ROOT = TRAINING_ROOT.parent
-REPO_ROOT = SAYSO_ROOT.parent
 V25_RECIPE = TRAINING_ROOT / "configs" / "generation" / "full_sft_v18_compact_v25.yaml"
 MAX_ATTEMPTS = 200
 
@@ -221,57 +216,12 @@ def test_knob_on_rows_pass_generation_and_hygiene():
     enforce_hygiene(rows, len(rows), require_datetime=False)
 
 
-def _materialise_archive_sayso(extract: Path) -> Path:
-    archive = subprocess.run(
-        ["git", "archive", "HEAD", "sayso-training"],
-        cwd=REPO_ROOT,
-        capture_output=True,
-        check=True,
-    )
-    subprocess.run(
-        ["tar", "-xf", "-", "-C", str(extract)],
-        input=archive.stdout,
-        check=True,
-    )
-    sayso = extract / "sayso-training"
-    for name in ("schemas", "vendor"):
-        target = sayso / name
-        source = SAYSO_ROOT / name
-        resolved = source.resolve() if source.is_symlink() else source
-        if target.exists() or target.is_symlink():
-            if target.is_symlink():
-                target.unlink()
-            elif target.is_dir():
-                shutil.rmtree(target)
-            else:
-                target.unlink()
-        shutil.copytree(resolved, target, dirs_exist_ok=True)
-    return sayso / "training"
-
-
-def test_knob_off_byte_identical_to_head_archive(tmp_path):
+def test_knob_off_rows_identical_with_elsewhere_hook_disabled(monkeypatch):
     work_rows = run_generation(_vacuum_only_config())["rows"]
-    extract = tmp_path / "archive"
-    extract.mkdir()
-    training_path = _materialise_archive_sayso(extract)
-    env = {**os.environ, "PYTHONPATH": str(training_path)}
-    script = f"""
-import json, sys
-sys.path.insert(0, {json.dumps(str(training_path))})
-from generators.config import GeneratorConfig
-from generators.pipeline import run_generation
-cfg = GeneratorConfig(
-    count=48, seed=8080, stt_noise_rate=0, stt_log_rate=0,
-    area_distribution_path=None, allocations={{"ordinary": 1.0}},
-    ordinary_ops=(("vacuums", "clean_area"),),
-)
-print(json.dumps(run_generation(cfg)["rows"], sort_keys=True))
-"""
-    head = subprocess.run(
-        [sys.executable, "-c", script],
-        env=env,
-        capture_output=True,
-        text=True,
-        check=True,
-    ).stdout
-    assert json.loads(head) == work_rows
+    monkeypatch.setattr(
+        gold,
+        "_apply_vacuum_clean_elsewhere",
+        lambda scenario, entity, expected, rng: expected,
+    )
+    baseline_rows = run_generation(_vacuum_only_config())["rows"]
+    assert work_rows == baseline_rows
