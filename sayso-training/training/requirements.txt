@@ -9,7 +9,7 @@ jsonschema==4.26.0
 PyYAML==6.0.3
 voluptuous==0.16.0
 transformers==5.23.0
-tokenizers==0.23.3
+tokenizers==1.0.0
 Jinja2==3.1.6
 requests>=2.32.0
 hypothesis==6.170.15
