@@ -195,7 +195,67 @@ Traffic is ~70% single-stream, so the weighted gain is smaller than the PAIR fig
 - Model: unsloth UD-Q4_K_M; MTP head rebuilt with Q8_0 layer and Q4_0 output; server sampling defaults T0.7/p0.8/k20.
 - FA2: scalar path forced for small GQA row counts, split-k tuned (12-22% on RDNA3).
 
+## Optional profiles
+
+### Muse Glimmer 1.5 30B + DFlash-2 (2026-12-19/20, optional, not active)
+
+Measured on the GPU host, image `sayso/llama.cpp:b13024-d2t-fuse-vulkan`. Profile `/srv/llm/sayso/scripts/llm-host/profiles/muse-glimmer-1.5-30b.yml`; prod remains `qwen4-35b-a3b-ora.yml`. Model files `/srv/llm/nvme/models/muse-glimmer-1.5`: Meta `meta-models/Muse-Glimmer-1.5-30B-GGUF` `Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` (14.6 GiB) plus `dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` DFlash-2 drafter (1.75 GiB); no mmproj (`--no-mmproj`). Layout `--ctx-size 262144 --parallel 4 --kv-unified`, f16 KV, 21.0 GiB VRAM, tools 6/6. Spec flags `--model-draft <drafter> --spec-type draft-dflash --spec-draft-n-max 3`. Sampling temp 1.0, top_p 0.95, top_k 64, `--reasoning-effort high`. `chat_template.pi.jinja` is Meta's template with Pi efforts minimal/none/off mapped to low (the stock template raises on anything but low/medium/high/xhigh).
+
+SOLO decode tok/s at ~22k depth (review/gen/edit), swept by `--spec-draft-n-max`:
+
+| `--spec-draft-n-max` | review/gen/edit |
+|---|---|
+| 3 | 87/82/97 |
+| 4 | 92/81/117 |
+| 5 | 90/83/115 |
+| 6 | 88/82/128 |
+| 7 | 75/74/118 |
+| 8 | 36/31/50 |
+| 10 | 35/29/48 |
+| 15 (Meta's recommended value) | 34/32/54 |
+| no draft | 46/46/46 |
+
+Qwen4-35B-A3B Ora on the same bench: 181/175/171. Prefill: Glimmer ~830 vs Ora ~1470 tok/s.
+
+Cause: llama bench forward cost at 22k depth for 1/2/4/8/16 tokens is 25.8/28.0/34.9/41.2/93.1 ms. The Vulkan mat-vec path covers at most 8 columns; a 16-token verify switches to MUL_MAT (97% of GPU time). draft-dflash2 gives identical results to draft-dflash.
+
+Concurrency, aggregate tok/s for 1/2/4 streams at ~22k each (review | edit):
+
+| config | review 1/2/4 streams | edit 1/2/4 streams |
+|---|---|---|
+| n-max 6 | 80/61/105 | 115/80/138 |
+| n-max 3 | 83/122/104 | 98/145/121 |
+| no draft | 46/87/146 | 46/87/146 |
+| Qwen4 Ora | 162/215/177 | 137/249/190 |
+
+Batched verify sums all active slots' drafts, so n-max 6 with 2 streams (14 columns) hits the cliff; n-max 3 keeps 2 streams at 8 columns, so it was chosen (the cost is single-stream edit 128 -> 97).
+
+Rejected/notes: Meta's n-max 15 is CUDA guidance; b13024 has no load-adaptive draft length. Next lever: Vulkan mat-vec for 9-16 columns (halo-box/strix-llama.cpp PR #310; ggml-org/llama.cpp issue #25356) - measured and rejected, see the 2026-12-20 entry under 'Rejected (measured)'.
+
 ## Rejected (measured)
+
+### Vulkan mat-vec for 9-16 columns (2026-12-20)
+
+`patches/0023-vulkan-mmv-9-16-cols.patch` ports halo-box/strix-llama.cpp PR #310 onto llama.cpp b13024 + patches 0021 + 0022 and admits device 0x744C next to 0x1586; region rules unchanged (tuned on gfx1151). Test image `sayso/llama.cpp:b13024-d2t-fuse-mmv16-vulkan`, not deployed.
+
+llama bench forward cost at 22k depth, Glimmer, ms:
+
+| tokens | 8 | 9 | 10 | 12 | 14 | 16 |
+|---|---|---|---|---|---|---|
+| stock | 41.1 | 92.9 | 92.0 | 92.8 | 92.7 | 92.7 |
+| patched | 42.6 | 46.9 | 49.4 | 55.2 | 64.8 | 85.8 |
+
+16 stays slow: Q4_K FFN gate/up m=19968 is outside the 15-16 column region.
+
+Correctness: KLD vs stock 12-token (int8 matmul) logits, Glimmer, 4 x 512 tokens: patched 12/14-token passes mean 0.000408, max 0.037, same top 99.41%; stock's own mat-vec path (4/8-token passes) mean 0.000348, max 0.033, same top 99.31%; stock 14-token pass 0.000000. The difference is the existing mat-vec vs int8-matmul kernel gap, not an error.
+
+Glimmer SOLO review/gen/edit tok/s at ~22k with the patch: n-max 6 = 88/82/128 (same as stock), 8 = 70/67/110 (stock 36/31/50), 10 = 68/55/103 (stock 35/29/48), 13 = 48/46/73, 15 = 37/36/63 (stock 34/32/54). Acceptance falls with draft length, so n-max 6 stays the single-stream best.
+
+Glimmer concurrency, aggregate tok/s 1/2/4 streams (review | edit): stock n-max 3 = 83/121/106 | 98/148/121; patched n-max 3 = 82/121/113 | 98/145/133; patched n-max 6 = 80/85/108 | 115/117/135 (stock n-max 6 was 80/61/105 | 115/80/138).
+
+Qwen4 Ora prod profile, stock vs patched image, aggregate 1/2/4 streams, two alternating rounds: review stock 162-167/190-215/164-167, patched 165/211-218/163-169 (flat); edit stock 139-152/238-251/178-199, patched 101-105/211-212/175-178 (single-stream edit about -30%).
+
+Verdict: rejected for prod (edit regression; prod's n-gram drafts give wide verify batches and the gfx1151 regions lose on some Qwen4 shapes); for Glimmer it only adds 6-10% at 4 streams, so the Glimmer profile stays on the stock image with n-max 3. A retune of the region table on gfx1100 would be needed before reconsidering.
 
 ### Strata 0.2.29 Qwen4 Compact, 4 x 64K (2026-12-10)
 

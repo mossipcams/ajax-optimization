@@ -28,6 +28,20 @@ gpu serve
 
 Key layout flags: `--override-tensor per_layer_token_embd=CPU`, `--lazy-mode on` (the n-gram table stays in host RAM, an explicit user-approved exception to the GPU-only rule), `--no-mmproj`, `-ngl 99`, `-fa on`, q4_0 KV (main and draft), `--ubatch-size 256`, `--ctx-size 262144 --parallel 4 --kv-unified`, `--ctx-checkpoints 8`, `--cache-ram 4096`, `--backend-sampling`. Speculative decoding, sampling defaults, and the `chat_template.pi.jinja` effort mapping are in the 2026-12-04 through 2026-12-07 entries in `docs/RESULTS.md`.
 
+## Optional Muse Glimmer 1.5 30B profile (not active)
+
+Optional inference profile `/srv/llm/sayso/scripts/llm-host/profiles/muse-glimmer-1.5-30b.yml`. Prod remains `qwen4-35b-a3b-ora.yml`. Model dir `/srv/llm/nvme/models/muse-glimmer-1.5`: Meta `meta-models/Muse-Glimmer-1.5-30B-GGUF` file `Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` (14.6 GiB) plus `dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`, a DFlash-2 drafter (1.75 GiB); no mmproj (`--no-mmproj`). Layout `--ctx-size 262144 --parallel 4 --kv-unified`, f16 KV, 21.0 GiB VRAM, tools 6/6. Speculative decoding: `--model-draft <drafter> --spec-type draft-dflash --spec-draft-n-max 3`. Sampling temp 1.0, top_p 0.95, top_k 64, `--reasoning-effort high`. Chat template `chat_template.pi.jinja` is Meta's template with Pi efforts minimal/none/off mapped to low (the stock template raises on anything but low/medium/high/xhigh). Measured results in `docs/RESULTS.md`.
+
+Switch to it:
+
+```bash
+gpu stop
+ln -sfn /srv/llm/sayso/scripts/llm-host/profiles/muse-glimmer-1.5-30b.yml /srv/llm/run/llama-compose.active
+gpu serve
+```
+
+Back to prod: the same commands with `/srv/llm/sayso/scripts/llm-host/profiles/qwen4-35b-a3b-ora.yml`.
+
 ## Layout
 
 | Path | What |
