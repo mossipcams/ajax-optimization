@@ -1,0 +1,22 @@
+{
+  "version": 3,
+  "description": "v26 area mix: v2 with whole-area lights restored (implicit_satellite_area 5 to 8, explicit_area 4 to 8 and area_wide_action 3 to 6 per_1000); every other scenario keeps its v2 weight. Total per_1000 rises from 56 to 66.",
+  "min_satellite_area_share_of_actionable_rows": 0.6,
+  "scenarios": {
+    "implicit_satellite_area": {"per_1000": 8, "min": 0},
+    "implicit_satellite_area_turn_on": {"per_1000": 3, "min": 0},
+    "explicit_area": {"per_1000": 8, "min": 0},
+    "exact_name_in_satellite_area": {"per_1000": 4, "min": 0},
+    "exact_name_outside_satellite_area": {"per_1000": 3, "min": 0},
+    "unique_entity_across_home": {"per_1000": 3, "min": 0},
+    "duplicate_name_clarification_outside_satellite_area": {"per_1000": 4, "min": 0},
+    "generic_noun_in_satellite_area": {"per_1000": 5, "min": 0},
+    "area_wide_action": {"per_1000": 6, "min": 0},
+    "area_alias": {"per_1000": 4, "min": 0},
+    "missing_satellite_area": {"per_1000": 3, "min": 0},
+    "unresolved_target_area": {"per_1000": 3, "min": 0},
+    "explicit_area_conflicts_with_satellite": {"per_1000": 4, "min": 0},
+    "multi_action_across_areas": {"per_1000": 4, "min": 0},
+    "exclusion_within_area": {"per_1000": 4, "min": 0}
+  }
+}

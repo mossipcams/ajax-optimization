@@ -350,9 +350,11 @@ V25_SCENARIOS: dict[str, Callable[..., _Built]] = {
     "implicit_satellite_area_turn_on": _implicit_on,
 }
 _BUILDERS = {**SCENARIOS, **V25_SCENARIOS}
+_V2_SCENARIOS = (set(SCENARIOS) - {"duplicate_name_clarification"}) | set(V25_SCENARIOS)
 _VERSION_SCENARIOS: dict[int, set[str]] = {
     1: set(SCENARIOS),
-    2: (set(SCENARIOS) - {"duplicate_name_clarification"}) | set(V25_SCENARIOS),
+    2: _V2_SCENARIOS,
+    3: _V2_SCENARIOS,
 }
 
 

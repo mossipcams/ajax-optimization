@@ -200,8 +200,9 @@ def _feasible_area_distribution(config: GeneratorConfig) -> Path | None:
         return None
     from generators.scenarios.area import assert_required_counts_feasible, load_distribution
 
+    plan = load_distribution(path)
     try:
-        assert_required_counts_feasible(load_distribution(path), config.count)
+        assert_required_counts_feasible(plan, config.count)
     except ValueError:
         return None
     return path
