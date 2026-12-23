@@ -639,6 +639,9 @@ def generate_row(
             0.0 if (real_home_row or variant is not None) else config.colour_vocab_extended_rate
         ),
         lamp_alias_lamps_only=config.lamp_alias_lamps_only,
+        lock_light_pair_rate=(
+            0.0 if (real_home_row or variant is not None) else config.lock_light_pair_rate
+        ),
         request_intent={"area": absence_area} if absence_area else (variant.get("request_intent") if variant else None),
     )
     if real_home_row:

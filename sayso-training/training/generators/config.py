@@ -69,6 +69,7 @@ class GeneratorConfig:
     alias_shared_head_rate: float = 0.0
     clean_area_elsewhere_rate: float = 0.0
     prefix_named_timer_rate: float = 0.0
+    lock_light_pair_rate: float = 0.0
     area_distribution_path: Path | None = None
     min_positive_per_operation: int = 1
     min_positive_per_tool: int = 1
@@ -112,6 +113,7 @@ class GeneratorConfig:
             "alias_shared_head_rate",
             "clean_area_elsewhere_rate",
             "prefix_named_timer_rate",
+            "lock_light_pair_rate",
             "stt_log_rate",
             "min_behavior_share",
         ):
@@ -261,6 +263,7 @@ class GeneratorConfig:
             alias_shared_head_rate=float(gen.get("alias_shared_head_rate", 0.0)),
             clean_area_elsewhere_rate=float(gen.get("clean_area_elsewhere_rate", 0.0)),
             prefix_named_timer_rate=float(gen.get("prefix_named_timer_rate", 0.0)),
+            lock_light_pair_rate=float(gen.get("lock_light_pair_rate", 0.0)),
             area_distribution_path=area_distribution_path,
             recipe_count=int(raw.get("count", 0)),
             min_positive_per_operation=int(coverage.get("min_positive_per_operation", 1)),
@@ -349,6 +352,8 @@ class GeneratorConfig:
             data["clean_area_elsewhere_rate"] = self.clean_area_elsewhere_rate
         if self.prefix_named_timer_rate:
             data["prefix_named_timer_rate"] = self.prefix_named_timer_rate
+        if self.lock_light_pair_rate:
+            data["lock_light_pair_rate"] = self.lock_light_pair_rate
         if self.ordinary_ops:
             data["ordinary_ops"] = [f"{cap}.{op}" for cap, op in self.ordinary_ops]
         if self.prompt_format != "sayso":
