@@ -12,6 +12,7 @@ from typing import Any
 from generators.grounding import entity
 from generators.homes import _eval_entity_names
 from generators.rendering import render_example
+from generators.tools import build_query, build_turn_off, build_turn_on
 from generators.validation import check_fuzzy_eval_overlap
 
 DEFAULT_DISTRIBUTION = Path(__file__).resolve().parents[2] / "configs" / "area_distribution_v1.json"
@@ -34,8 +35,11 @@ _AREA_BLOCK_MARKER = "\ntarget_area_source: "
 
 def load_distribution(path: Path | str | None = None) -> dict[str, Any]:
     plan = json.loads(Path(path or DEFAULT_DISTRIBUTION).read_text(encoding="utf-8"))
-    unknown = set(plan["scenarios"]) - set(SCENARIOS)
-    missing = set(SCENARIOS) - set(plan["scenarios"])
+    expected = _VERSION_SCENARIOS.get(plan["version"])
+    if expected is None:
+        raise ValueError(f"unknown area distribution version {plan['version']!r}")
+    unknown = set(plan["scenarios"]) - expected
+    missing = expected - set(plan["scenarios"])
     if unknown or missing:
         raise ValueError(f"area distribution scenarios mismatch: unknown={sorted(unknown)} missing={sorted(missing)}")
     return plan
@@ -67,9 +71,6 @@ _CEILING_FORMS = ("turn on the {n}", "switch {n} on")
 
 
 def _ceiling_name(area: str) -> str:
-    # The first light noun whose "<area> <noun>" name is not an eval entity and whose command forms clear the
-    # fuzzy eval screen. Area specs are seeded by slot index, so a rejected name would be rebuilt identically on
-    # every retry. The choice is a pure function of the area, so every scenario that names the light agrees on it.
     evals = _eval_entity_names()
     for noun in _CEILING_NOUNS:
         name = f"{area} {noun}"
@@ -175,6 +176,94 @@ def _duplicate(rng, sat, other, extra) -> _Built:
     return utterance, sat[0], (other[0], extra[0]), sat[0], expected, {}, question
 
 
+def _duplicate_outside(rng, sat, other, extra) -> _Built:
+    utterance = _pick(rng, "turn on the lamp", "switch the lamp on", "put the lamp on", "turn the lamp on please")
+    question = f"Which Lamp do you mean, the one in the {other[0]} or the {extra[0]}?"
+    expected = {"kind": "no_action", "response": "clarify", "calls": []}
+    return utterance, sat[0], (other[0], extra[0]), other[0], expected, {}, question
+
+
+_SATELLITE_LIGHTS_ON = (
+    "turn on the lights in here",
+    "switch on the lights in here",
+    "turn the lights on in here",
+    "lights on in here",
+    "put the lights on please",
+)
+
+
+def _implicit_on(rng, sat, other, extra) -> _Built:
+    utterance = _pick(rng, *_SATELLITE_LIGHTS_ON)
+    call = _call("HassTurnOn", **_lights(area=sat[0]))
+    return utterance, sat[0], (sat[0], other[0]), extra[0], {"kind": "action", "calls": [call]}, {}, None
+
+
+_GENERIC_NOUNS: dict[str, tuple[str, tuple[str, ...]]] = {
+    "lamp": ("lights", ("Table Lamp", "Arc Lamp", "Piano Lamp", "Tripod Lamp")),
+    "fan": ("fans", ("Box Fan", "Tower Fan", "Pedestal Fan", "Clip Fan")),
+    "plug": ("switches", ("Printer Plug", "Router Plug", "Charger Plug", "Monitor Plug")),
+    "speaker": ("media_players", ("Bookshelf Speaker", "Sonos Speaker", "Portable Speaker", "Desk Speaker")),
+}
+_GENERIC_FORMS: dict[str, tuple[str, ...]] = {
+    "turn_on": (
+        "put the {n} on",
+        "turn on the {n} please",
+        "could you put the {n} on",
+        "{n} on please",
+        "power on the {n}",
+        "switch the {n} on please",
+    ),
+    "turn_off": (
+        "could you kill the {n} for me",
+        "shut the {n} off",
+        "turn the {n} off please",
+        "power off the {n}",
+        "shut off the {n} please",
+        "{n} off please",
+    ),
+    "query_state": (
+        "is the {n} still on",
+        "did I leave the {n} on",
+        "is the {n} on right now",
+        "did someone leave the {n} on",
+        "did we leave the {n} on",
+    ),
+}
+_STATUS_NOUNS = ("lamp", "fan", "plug")
+
+
+def _generic_forms(noun: str, operation: str) -> list[str]:
+    return [
+        form
+        for form in _GENERIC_FORMS[operation]
+        if not check_fuzzy_eval_overlap(form.format(n=noun))
+        and not check_fuzzy_eval_overlap(form.format(n=noun).capitalize() + ("?" if operation == "query_state" else "."))
+    ]
+
+
+def _generic_noun(rng, sat, other, extra) -> _Built:
+    operation = rng.choice(tuple(_GENERIC_FORMS))
+    noun = rng.choice(_STATUS_NOUNS if operation == "query_state" else tuple(_GENERIC_NOUNS))
+    capability, pool = _GENERIC_NOUNS[noun]
+    evals = _eval_entity_names()
+    names = rng.sample([name for name in pool if name.casefold() not in evals], 3)
+    entities = [
+        entity(name, capability, area, state="on")
+        for name, area in zip(names, (sat[0], other[0], extra[0]))
+    ]
+    for item in entities:
+        item["entity_id"] = f"{item['domain']}.{_slug(item['area'])}_{_slug(item['name'])}"
+    target = entities[0]
+    utterance = rng.choice(_generic_forms(noun, operation)).format(n=noun)
+    if operation == "query_state":
+        expected = {"kind": "status", "calls": [build_query(target)], "state": target["state"]}
+    else:
+        build = build_turn_on if operation == "turn_on" else build_turn_off
+        expected = {"kind": "action", "calls": [build(target)]}
+    fields = {"entities": entities, "capability": capability, "operation": operation}
+    return utterance, sat[0], (), other[0], expected, fields, None
+
+
 def _area_wide(rng, sat, other, extra) -> _Built:
     utterance = _pick(rng, "turn off everything in the {a}", "switch off everything in the {a}").format(a=other[0].lower())
     call = _call("HassTurnOff", area=other[0])
@@ -255,15 +344,29 @@ SCENARIOS: dict[str, Callable[..., _Built]] = {
     "multi_action_across_areas": _multi,
     "exclusion_within_area": _exclusion,
 }
+V25_SCENARIOS: dict[str, Callable[..., _Built]] = {
+    "duplicate_name_clarification_outside_satellite_area": _duplicate_outside,
+    "generic_noun_in_satellite_area": _generic_noun,
+    "implicit_satellite_area_turn_on": _implicit_on,
+}
+_BUILDERS = {**SCENARIOS, **V25_SCENARIOS}
+_VERSION_SCENARIOS: dict[int, set[str]] = {
+    1: set(SCENARIOS),
+    2: (set(SCENARIOS) - {"duplicate_name_clarification"}) | set(V25_SCENARIOS),
+}
 
 
 def build_area_spec(scenario: str, index: int, seed: int) -> dict[str, Any]:
     rng = random.Random(zlib.crc32(f"{seed}:{scenario}:{index}".encode()))
     sat, other, extra = rng.sample(_AREAS, 3)
-    utterance, satellite, lamp_areas, desk_area, expected, fields, question = SCENARIOS[scenario](
+    utterance, satellite, lamp_areas, desk_area, expected, fields, question = _BUILDERS[scenario](
         rng, sat, other, extra
     )
     home = _home(index, satellite, [sat, other, extra], lamp_areas, desk_area)
+    added = fields.pop("entities", [])
+    if added:
+        home["entities"] += added
+        home["size"] = len(home["entities"])
     if fields.get("category") == "exclusion":
         expected = {**expected, "calls": _exclusion_calls(home, satellite, fields["excluded_names"][0])}
     candidate_id = f"area_{scenario}_{seed}_{index:05d}"

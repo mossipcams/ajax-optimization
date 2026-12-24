@@ -14,9 +14,11 @@ from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[2]
-VENDOR_SAYSO = ROOT / "vendor" / "SaySo"
 sys.path.insert(0, str(ROOT))
-sys.path.insert(1, str(VENDOR_SAYSO))
+
+from training_paths import configure
+
+configure()
 
 import evals.runner as runner
 from evals.adapters import InMemoryAdapter

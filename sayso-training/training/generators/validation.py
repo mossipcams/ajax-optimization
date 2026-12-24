@@ -15,7 +15,7 @@ from pathlib import Path
 import yaml
 
 from adapters.schema import ALLOWED_HASS_TOOLS, tool_schema_map, validate_tool_arguments, v2_openai_tools
-from generators.context import COMPACT_CONTRACT, STATIC_CONTEXT_HEADER
+from generators.context import COMPACT_AREA_CONTRACT, COMPACT_CONTRACT, STATIC_CONTEXT_HEADER
 from generators.tools import _OPERATION_TOOLS, HA_TOOL_NAMESPACES, namespaced_tool_name, script_tool_name
 from generators.capability_registry import CAPABILITIES, SupportLevel, entity_supports, is_satellite_name
 from generators.config import DEFAULT_TOKEN_BUDGET
@@ -544,6 +544,7 @@ def validate_serialized_row(
         or gate_named_device_calls(row)
         or gate_unjustified_refusal(row)
         or gate_clarification(row)
+        or gate_duplicate_clarify(row)
         or gate_on_off_polarity(row)
         or gate_hidden_capability_refusal(row)
         or gate_call_referents(row)
@@ -609,8 +610,9 @@ def _static_entities(system_prompt: str) -> tuple[dict[str, Any], ...]:
     return tuple(entities)
 
 
-_COMPACT_DEVICE_LINE = re.compile(r"(.+) \(([^()]+)\)")
-_COMPACT_AREA_PREFIXES = ("satellite_area:", "target_area:", "target_area_source:")
+_COMPACT_DEVICE_LINE = re.compile(r"(\S+) '(.+)' = (.+)")
+_COMPACT_DATE_PREFIX = "The current time and date is "
+_COMPACT_FORBIDDEN = ("also called:", "Area context:", "You are SaySo")
 _NAMESPACED_TOOL_NAMES = tuple(namespaced_tool_name(bare) for bare in HA_TOOL_NAMESPACES)
 _SCRIPT_PARAMETERS = {"type": "object", "properties": {}}
 
@@ -621,43 +623,58 @@ def _compact_entities(system_prompt: str) -> tuple[dict[str, Any], ...]:
         return ()
     entities: list[dict[str, Any]] = []
     area: str | None = None
+    last_entity: str | None = None
     for line in lines[lines.index("Devices:") + 1 :]:
-        if line.startswith("Area context:"):
+        if line.startswith(_COMPACT_DATE_PREFIX) or line == "User instruction:":
             break
-        if line.startswith("## "):
-            area = line[3:]
+        if line.startswith("## Area: "):
+            area = line[len("## Area: ") :]
             continue
-        if not line.startswith("- "):
-            continue
-        device, _, alias_text = line[2:].partition(", also called: ")
-        match = _COMPACT_DEVICE_LINE.fullmatch(device)
+        match = _COMPACT_DEVICE_LINE.fullmatch(line)
         if match is None:
             raise ValueError(f"malformed compact device line: {line!r}")
-        aliases = [alias.strip() for alias in alias_text.split(", ") if alias.strip()]
+        entity_id = match.group(1)
+        if entity_id == last_entity and entities:
+            entities[-1]["names"].append(match.group(2))
+            continue
+        last_entity = entity_id
         entities.append(
             {
-                "names": [match.group(1), *aliases],
-                "domain": match.group(2),
-                "areas": [] if area in (None, "No area") else [area],
+                "names": [match.group(2)],
+                "domain": entity_id.split(".", 1)[0],
+                "areas": [] if area is None else [area],
             }
         )
     return tuple(entities)
 
 
+_AREA_BLOCK_MARKER = "\nArea context:\n"
+_AREA_BLOCK = re.compile(
+    r"satellite_area: .+\ntarget_area: .+\ntarget_area_source: (?:explicit|multiple|satellite|none)"
+)
+
+
 def validate_emitted_row(row: dict[str, Any]) -> str | None:
-    if (row.get("metadata") or {}).get("contract") != COMPACT_CONTRACT:
+    contract = (row.get("metadata") or {}).get("contract")
+    if contract not in (COMPACT_CONTRACT, COMPACT_AREA_CONTRACT):
         return "compact_contract_metadata"
     messages = row.get("messages") or []
     if not messages or messages[0].get("role") != "system":
         return "compact_system_missing"
-    lines = _system_prompt(row).split("\n")
+    content = _system_prompt(row)
+    if contract == COMPACT_AREA_CONTRACT:
+        content, marker, block = content.rpartition(_AREA_BLOCK_MARKER)
+        if not marker or not _AREA_BLOCK.fullmatch(block):
+            return "compact_area_block_missing"
+    lines = content.split("\n")
     if "Devices:" not in lines:
         return "compact_device_list_missing"
-    block = lines[-4:]
-    if block[0] != "Area context:" or any(
-        not line.startswith(prefix) for line, prefix in zip(block[1:], _COMPACT_AREA_PREFIXES)
-    ):
-        return "compact_area_block_missing"
+    if any(marker in content for marker in _COMPACT_FORBIDDEN):
+        return "compact_prompt_forbidden_content"
+    if any(line.startswith("- ") for line in lines):
+        return "compact_prompt_forbidden_content"
+    if lines[-1] != "User instruction:" or not lines[-2].startswith(_COMPACT_DATE_PREFIX):
+        return "compact_prompt_tail_missing"
     tools = row.get("tools") or []
     if any(
         tool["function"]["name"] not in ALLOWED_HASS_TOOLS and tool["function"].get("parameters") != _SCRIPT_PARAMETERS
@@ -779,7 +796,7 @@ def _target_consistency_reason(row: dict[str, Any]) -> str | None:
         if not entries:
             return "unknown_canonical_entity"
         area = arguments.get("area")
-        if isinstance(area, str):
+        if isinstance(area, str) and bare != "HassVacuumCleanArea":
             entries = [entry for entry in entries if area.casefold() in {a.casefold() for a in entry["areas"]}]
             if not entries:
                 return "target_outside_area"
@@ -1029,6 +1046,26 @@ def gate_clarification(row: dict[str, Any]) -> str | None:
         reason = _clarification_reason(candidates, reference, {**row, "messages": messages[:index]})
         if reason:
             return reason
+    return None
+
+
+def _duplicate_clarify_candidate(candidates: list[tuple[str, str | None]]) -> bool:
+    seen: set[str] = set()
+    for text, area in candidates:
+        spellings = _spellings(area if area is not None else text)
+        if spellings & seen:
+            return True
+        seen.update(spellings)
+    return False
+
+
+def gate_duplicate_clarify(row: dict[str, Any]) -> str | None:
+    for message in row.get("messages") or []:
+        if message.get("role") != "assistant" or not message.get("train_on_turn") or message.get("tool_calls"):
+            continue
+        candidates = _clarify_candidates(str(message.get("content") or ""))
+        if candidates is not None and _duplicate_clarify_candidate(candidates):
+            return "duplicate_clarify_candidate"
     return None
 
 

@@ -108,7 +108,8 @@ deploying either. The parent's 4-slot/128k KV constraints apply to serving.
 
 `scripts/publish_model.sh` targets releases in `mossipcams/SaySo` and updates
 constants in the submodule checkout. Publishing therefore leaves that checkout
-dirty for a separate upstream review; it does not update the recorded gitlink.
+dirty for a separate upstream review; it does not update the recorded gitlink. Its
+`DEFAULT_MODEL_SHA256` rewrite accepts both the single-line and parenthesized forms.
 
 ## home-llm eval harness
 
@@ -122,10 +123,10 @@ existing SaySo scorer. Serve a model with llama-server and point the harness at 
 # acon96/Home-FunctionGemma-270m GGUF: the GGUF embeds the FunctionGemma chat template
 llama-server -m Home-FunctionGemma-270m.q4_0.gguf --jinja --port 8080
 
-# SaySo champion (SaySo LFM v18 350M Q4_K_M,
-# /srv/llm/lfm/runs/sayso-promotion/SaySo-LFM-v18-350M-Q4_K_M.gguf): trained on the
-# native SaySo prompt, not the home-llm format, so it emits non-home-llm text here
-llama-server -m SaySo-LFM-v18-350M-Q4_K_M.gguf --jinja --port 8080
+# SaySo champion (SaySo LFM v20 350M Q4_K_M,
+# /srv/llm/lfm/runs/sayso-promotion/SaySo-LFM-v20-350M-Q4_K_M.gguf): trained on the
+# compact (home-llm text) prompt, release model-v5
+llama-server -m SaySo-LFM-v20-350M-Q4_K_M.gguf --jinja --port 8080
 
 python scripts/homellm_eval.py --base-url http://127.0.0.1:8080/v1 --model <model-id> \
   --label home-functiongemma-270m --out /tmp/homellm-eval.json
@@ -163,17 +164,105 @@ script calls); excluding script and unavailable cases gives 385 vs 404. One trai
 seed per format. The home-llm format has no satellite area: 8 wrong_target_area
 flags vs 0 for native.
 
+### Champion v20
+
+`eval.champion` in `training/configs/training_baseline.json` is SaySo LFM v20 350M Q4_K_M
+(`prompt_format: compact`, release `model-v5`, promoted by manual override 2026-12-09): 447/530 on
+the promotion suite versus 421 for the v18 champion (47 gains, 21 losses), context 15/16 versus 14,
+8 `wrong_target_area` flags versus 0. v18 is its `previous_champion`. Details in
+[training/TRAINING_LOG.md](training/TRAINING_LOG.md).
+
 ### Compact prompt contract (generator)
 
 `GENERATION_CONFIG` points at `training/configs/generation/full_sft_v18_compact.yaml`
-(`prompt_format: compact`). The generator renders SaySo's compact prompt natively
-(`sayso_contract.compact_prompt`) from the structured home and emits plain tool names, so
-`./sayso generate` produces compact rows without a conversion step. The label gates read the
-compact device list and area block, and `validate_emitted_row` checks the emitted rows
-against `ALLOWED_HASS_TOOLS`. Sayso-format configs (`prompt_format` absent or `sayso`) are
+(`prompt_format: compact`, contract tag `compact_v2`). Generation draws the same sayso corpus as a config without
+`prompt_format`: every generation-time decision (area-slice classification that reads the Area context,
+token-budget fast path, dedup, allocation) sees the sayso `Static Context` rendering, and
+`./sayso generate` converts rows to the home-llm prompt only at emit, via
+`homellm_format.homellm_training_row` (the vendored SaySo's `sayso_contract.compact_prompt`, SaySo PR #244,
+pinned `f186ba3`): persona `You are 'Al', ...`, `Devices:`, no-area lines, `## Area: X` groups, the
+pinned date line, and `User instruction:`; messages are `[system, user]` with no Area context block, and
+tools are plain names via `plain_tool_specs`. The device list keeps the v18 training shape (context
+entities included, calendar/script domains excluded, states rendered `unknown`), which differs from
+SaySo eval goldens (raw entities) by user decision. Emitted compact rows carry `metadata.contract: compact_v2`,
+and `validate_emitted_row` checks the emitted rows against `ALLOWED_HASS_TOOLS`.
+Sayso-format configs (`prompt_format` absent or `sayso`) are
 unchanged. Invariant 18 in [docs/PIPELINE.md](docs/PIPELINE.md) records the contract.
 `training/compact_format.py` and the `prompt_format: compact` export hook stay for the in-flight
 provenance of `render_compact_v18.yaml`; do not pass that render config to a compact corpus.
+
+Pipeline evals use the generation config's `prompt_format` for the candidate and the champion record's
+`prompt_format` (default `sayso`) for the champion. `training_paths.configure()` registers the SaySo
+integration modules without Home Assistant.
+
+## Generator analysis tools
+
+Run from `sayso-training/`. `check_reference_balance.py` and `blind_label_check.py` run under plain `python3 -I`. `build_intents_dev.py` and `build_wording_pile.py` import the generator: activate `training/.venv` and set `PYTHONPATH` from `training_paths.py`.
+
+Reference balance per capability, or per tool with `--by tool`. The three gate flags exit 1 when a cell is below its threshold; none has a default, so a run without them only prints the table:
+
+```bash
+python3 -I training/scripts/check_reference_balance.py <corpus>.jsonl --by tool --json <out>.json
+python3 -I training/scripts/check_reference_balance.py <corpus>.jsonl --min-nonverbatim-share 0.5 --min-act-share 0.5 --min-cell-rows 20 --min-key-nonverbatim-share 0.2
+```
+
+`--min-act-share` applies only to cells with at least `--min-cell-rows` rows.
+
+Intents dev set. It is built from the OHF-Voice/intents `tests/en` cases (CC-BY-4.0) and is written to `--out`; it is not copied into the repository. The generator already uses the same project's sentence templates as seed wording (`generators/ohf.py`), so this set measures Home Assistant's own grammar with unseen device names, not unseen wording:
+
+```bash
+PYTHONPATH=$(python training_paths.py) python training/scripts/build_intents_dev.py --intents <intents-checkout> --out <out-dir>
+```
+
+The intents dev set must be scored by whether the same devices and values are affected, because Home Assistant's labels and SaySo's differ in optional arguments.
+
+Blind label check. It sends rendered prompts of sampled corpus rows to a teacher model and reports agreement with the gold labels:
+
+```bash
+python3 -I training/scripts/blind_label_check.py <corpus>.jsonl --endpoint <base-url> --model <teacher> --api-key-env <ENV_VAR> --sample 200 --out <out>.jsonl
+```
+
+The blind label check's target and exact agreement rates are sensitive to the same differences, and its act-versus-text rate is the dependable number.
+
+For Anthropic models on the OpenAI-compatible endpoint (`https://api.anthropic.com/v1`), use `claude-sonnet-5-5` for blind label auditing; no profile flags are required beyond the standard audit flags. The `--profile` setting defaults to `auto`: when the endpoint hostname is Anthropic's (`anthropic.com` or a subdomain, or `claude.com`/`*.claude.com`), the request omits `temperature`/`top_p` (omitting them is required for current Anthropic models), never sends `response_format` (Anthropic's OpenAI-compatible layer rejects it), and defaults `--max-tokens` to 4096 because the endpoint requires it. Anthropic requests also rewrite tool schemas the endpoint rejects: for a tool `parameters` schema with a top-level `anyOf`/`oneOf`/`allOf` (the v22 corpus's `HassStartTimer`/`HassDecreaseTimer` schemas), only those top-level composition keywords (plus an original top-level `$ref`, when present) move into a `$defs` entry and are re-applied through a root-level `$ref`; `type`, `properties`, `required`, and every other root constraint stay in place, tool names and inputs are unchanged, and the row's stored tools are untouched; non-Anthropic requests send the stored schemas unchanged. Bearer auth works as with any OpenAI-compatible server. Non-Anthropic endpoints keep the previous request unchanged (`temperature: 0`, no `max_tokens` unless asked). Use `--profile default` to force the old request shape against a custom proxy that accepts it, or `--profile claude` to force Anthropic-compatible settings against a mock or custom proxy.
+
+Adversarial discovery. `--mode discover` sends fixed rule text to a reviewer model (`claude-opus-5-5` for adversarial discovery) and asks it to propose data-only counterexamples against the generator: typed, bounded synthetic slot inputs, never rendered rows, code, or commands. The script validates each candidate against the pinned capability registry (`capability`, `operation` must be a trainable operation, `index`/`attempt`/`home_size` are bounded integers), then runs the real generator entry point (`row_generation.generate_row`, as `training/tests/test_generator_label_audit.py` uses it) with the local recipe, and checks every rendered row with the repository's own post-render validation: `validate_serialized_row` (hard gates, including the script-tool exception) plus the pipeline's row rejection (fuzzy-eval overlap, quality overlap, unsupported calls, tool contract). A candidate is `confirmed` only when the actual generator output reproducibly disagrees with those local checks; model disagreement alone is never confirmation. Invalid inputs, generator rejections, and evaluation errors are kept separately as `suspected` with the reason. Generated cases use the recipe's synthetic home only, and `discover` refuses any recipe with `synthetic_only: false`, so this audit never reads real homes (the default `training/configs/generation/smoke.yaml` is synthetic-only); the tool never writes corpora, gates, or gold sets:
+
+```bash
+python3 -I training/scripts/blind_label_check.py --mode discover --endpoint https://api.anthropic.com/v1 --model claude-opus-5-5 --api-key-env ANTHROPIC_API_KEY --budget 8 --proposals <proposals>.jsonl --confirmed <confirmed>.jsonl --suspected <suspected>.jsonl --clusters <clusters>.json
+```
+
+`discover` needs the generator dependencies (`PyYAML`, `jsonschema`, `transformers` tokenizer for the token-budget gate); use the training venv from the setup section above. The default rule text is the repository's own `generators/audit.py`, `adapters/schema.py`, and `generators/validation.py` sources; `--rules <file>` can be repeated to select other fixed sources explicitly. Output paths are rejected if they alias each other or any input, including the recipe and the default rule sources resolved from the repository root regardless of the current working directory. Candidates beyond `--budget` are capped before validation. A failed or unparseable API response exits 1, reports the provider `finish_reason` when the endpoint supplied one, and leaves existing case files untouched.
+
+Artifacts: `--proposals` holds every candidate with its local verdict (`clean`, `confirmed`, `input_invalid`, `generation_rejected`, `evaluation_error`); `--confirmed` holds only reproducible violations, each record carrying a stable `case_id` (sha256 of the canonical case), the observed defect signals, the generator slot input, the recipe path and seed, and the exact rendered row; `--suspected` holds everything the local checks could not confirm and why; `--clusters` groups case ids by the local failure reason. A confirmed case is evidence for review, not an automatic fix: review it by hand, fix the generator independently, then replay. The audit model stays independent of implementation fixes.
+
+Regression replay. `--mode replay` re-runs preserved confirmed-case artifacts offline, with no API call and no credentials, by re-running the real generator on each stored slot input and re-checking the output with the current validators. Exit is 0 when every case is resolved, 1 when any case still reproduces (`persistent`) or an artifact is unusable (`error`), and 2 when the validators, input file, or output paths cannot be used; malformed or tampered artifacts are reported as `error`, never silently treated as resolved:
+
+```bash
+python3 -I training/scripts/blind_label_check.py --mode replay --cases <confirmed>.jsonl --out <replay-report>.jsonl --clusters <replay-clusters>.json
+```
+
+The report records each case as `persistent`, `resolved`, or `error` with the current defect signals or generator rejection, so the discover, review, independent fix, replay loop repeats until replay exits 0. Replay reruns generation, so a real generator fix resolves a persistent case without touching the preserved artifact. Replay rejects artifacts whose `seed` no longer matches the recipe seed (seed drift) or whose recipe is not `synthetic_only`, and validates stored slots exactly as discovery does, so drifted or malformed artifacts surface as `error` instead of regenerating.
+
+Real-shape recipe. The recipe key `real_shape_rate` (default `0.0`, off; default output is unchanged) makes device lists look like real homes: an area named Bedroom, names ending in ` 2`, appliance-named switches, and model-style names. It changes device lists only. It does not reach the `grounding.py` or `shared_alias.py` homes. Area-less entities and duplicate names are not added. The variant `training/configs/generation/full_sft_v18_compact_real_shape.yaml` is the compact v18 recipe with `real_shape_rate: 0.5`:
+
+```bash
+./sayso generate --config training/configs/generation/full_sft_v18_compact_real_shape.yaml
+```
+
+Value templates. `write --values` writes `{value}` templates for the six value operations (`--ops` selects among them). Value templates need a pile built this way; the pinned `wording_v2` pile has none, so current recipes are unchanged:
+
+```bash
+PYTHONPATH=$(python training_paths.py) python training/scripts/build_wording_pile.py write --url <base-url> --model <writer> --values --out <pile>.jsonl
+```
+
+Piles merge. `merge` combines wording piles into one with a manifest:
+
+```bash
+PYTHONPATH=$(python training_paths.py) python training/scripts/build_wording_pile.py merge --piles <pile-a>.jsonl <pile-b>.jsonl --out <merged>.jsonl --manifest <manifest>.json
+```
+
+The recipe `training/configs/generation/full_sft_v18_compact_pile_v3.yaml` is the compact v18 recipe pinned to the pile `training/configs/piles/wording_v3.jsonl`, wording_v2's templates plus value templates.
 
 ## Generation gates and snapshot backup
 

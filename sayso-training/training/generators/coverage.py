@@ -21,6 +21,7 @@ _NO_ACTION_OUTCOMES = {
     "clarify": CLARIFY,
     "not_understood": CLARIFY,
     "area_unavailable": ABSENCE,
+    "device_not_exposed": ABSENCE,
     "unsupported": UNSUPPORTED,
     "device_unsupported": UNSUPPORTED,
     "refuse": UNSUPPORTED,

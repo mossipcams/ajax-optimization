@@ -1,14 +1,10 @@
 #!/usr/bin/env python3
-"""Build the slotted wording pile: writer phrasings, blind verifier agreement, sha-pinned JSONL.
-
-Offline only. Generation does not import this module; the recipe pins the output by sha256.
-Subcommands: write (writer model), verify (verifier model), finalize (agreed entries + manifest).
-"""
 
 from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib
 import json
 import os
 import random
@@ -28,14 +24,13 @@ for path in (ROOT, REPO):
     if str(path) not in sys.path:
         sys.path.insert(0, str(path))
 
-from evals import cases as eval_cases  # noqa: E402
-from generators.capability_registry import (  # noqa: E402
-    CAPABILITIES,
-    CapabilitySpec,
-    OperationSpec,
-    SupportLevel,
-    trainable_operations,
-)
+eval_cases = importlib.import_module("evals.cases")
+capability_registry = importlib.import_module("generators.capability_registry")
+CapabilitySpec = capability_registry.CapabilitySpec
+OperationSpec = capability_registry.OperationSpec
+SupportLevel = capability_registry.SupportLevel
+CAPABILITIES = capability_registry.CAPABILITIES
+trainable_operations = capability_registry.trainable_operations
 
 STYLES: dict[str, str] = {
     "direct": "a direct imperative command",
@@ -61,8 +56,17 @@ AREA_NOUNS: dict[str, frozenset[str]] = {
     "climate": frozenset({"thermostat", "thermostats", "heating", "climate"}),
     "locks": frozenset({"lock", "locks", "doors"}),
 }
+VALUE_OPS: dict[str, tuple[str, str, str]] = {
+    "lights.set_brightness": ("a brightness percentage such as '40 percent'", "40 percent", "desk lamp"),
+    "lights.set_color": ("a colour name such as 'blue' or 'warm white'", "blue", "desk lamp"),
+    "fans.set_speed": ("a fan speed such as 'medium' or '50 percent'", "medium", "ceiling fan"),
+    "climate.set_temperature": ("a temperature such as '21 degrees'", "21 degrees", "thermostat"),
+    "media_players.volume_set": ("a volume level such as '30 percent'", "30 percent", "living room speaker"),
+    "covers.set_position": ("a position such as '50 percent' or 'halfway'", "50 percent", "bedroom blinds"),
+}
+SAMPLE_AREA = "kitchen"
 DEFAULT_N = 40
-DEFAULT_URL = "http://127.0.0.1:8000/v1"  # VM-local llama-server
+DEFAULT_URL = "http://127.0.0.1:8000/v1"
 MIN_WORDS, MAX_WORDS = 2, 14
 MAX_TOKENS = 4096
 ATTEMPTS = 3
@@ -151,8 +155,12 @@ def wording_operations() -> list[tuple[str, CapabilitySpec, OperationSpec]]:
     ]
 
 
-def select_operations(spec: str | None) -> list[tuple[str, CapabilitySpec, OperationSpec]]:
-    ops = wording_operations()
+def value_operations() -> list[tuple[str, CapabilitySpec, OperationSpec]]:
+    return [item for item in wording_operations() if item[0] in VALUE_OPS]
+
+
+def select_operations(spec: str | None, values: bool = False) -> list[tuple[str, CapabilitySpec, OperationSpec]]:
+    ops = value_operations() if values else wording_operations()
     if not spec:
         return ops
     wanted = {part.strip() for part in spec.split(",") if part.strip()}
@@ -166,18 +174,21 @@ def supports_area(cap: CapabilitySpec, op: OperationSpec) -> bool:
     return "area" in cap.targeting_modes and op.support is SupportLevel.SUPPORTED
 
 
-def write_prompt(op_key: str, cap: CapabilitySpec, op: OperationSpec, style: str, n: int) -> str:
+def write_prompt(op_key: str, cap: CapabilitySpec, op: OperationSpec, style: str, n: int, values: bool = False) -> str:
     slot_rule = "Each phrasing must contain exactly one slot: {name} for the named device"
     noun_rule = "Do not put a device noun such as light, fan or tv right after {name}. "
     if supports_area(cap, op):
         slot_rule += " or {area} for the whole area"
         noun_rule += "With {area}, also name the devices, for example 'turn on {area} lights'. "
+    value_rule = ""
+    if values:
+        value_rule = f"Each phrasing must also contain {{value}} exactly once, standing for {VALUE_OPS[op_key][0]}. "
     gloss = f"{cap.name.replace('_', ' ')}: {op.name.replace('_', ' ')}"
     return (
         f"Write {n} different things a person in a home might say to a voice assistant "
         f"to make this happen ({op_key}; {gloss}).\n"
         f"Style: {STYLES[style]}.\n"
-        f"{slot_rule}. Do not use any other braces. {noun_rule}Each phrasing must be "
+        f"{slot_rule}. Do not use any other braces. {noun_rule}{value_rule}Each phrasing must be "
         f"{MIN_WORDS} to {MAX_WORDS} words. Vary wording and sentence shape.\n"
         f"Reply with only a JSON array of {n} strings, no commentary."
     )
@@ -187,9 +198,19 @@ def verify_options(cap_name: str) -> list[str]:
     return [key for key, cap, _ in wording_operations() if cap.name == cap_name] + [AMBIGUOUS, UNNATURAL]
 
 
-def verify_prompt(templates: list[str], options: list[str], cap_name: str) -> str:
+def verifier_text(entry: dict[str, Any]) -> str:
+    template = entry["template"]
+    if "{value}" not in template:
+        return template
+    _, value, device = VALUE_OPS[entry["op"]]
+    return template.replace("{name}", device).replace("{area}", SAMPLE_AREA).replace("{value}", value)
+
+
+def verify_prompt(templates: list[str], options: list[str], cap_name: str, sampled: bool = False) -> str:
     slot_hint = (
-        "In each, {name} stands for the timer's name (such as 'laundry'), not a device name.\n"
+        "In each, the device or area name and the value are sample text filled into the template.\n"
+        if sampled
+        else "In each, {name} stands for the timer's name (such as 'laundry'), not a device name.\n"
         if cap_name == "timers"
         else "In each, {name} stands for a device name and {area} stands for an area name.\n"
     )
@@ -207,14 +228,17 @@ def verify_prompt(templates: list[str], options: list[str], cap_name: str) -> st
     )
 
 
-def slot_check(template: str, area_ok: bool) -> str | None:
-    """Return the name of the filter that rejects this template, or None when it is valid."""
+def slot_check(template: str, area_ok: bool, value: bool = False) -> str | None:
     slots = _SLOT.findall(template)
     if "{" in _SLOT.sub("", template) or "}" in _SLOT.sub("", template):
         return "braces"
-    if len(slots) != 1 or slots[0] not in SLOTS:
+    if value:
+        valid = len(slots) == 2 and sorted(slots) in (["name", "value"], ["area", "value"])
+    else:
+        valid = len(slots) == 1 and slots[0] in SLOTS
+    if not valid:
         return "slot"
-    if slots[0] == "area" and not area_ok:
+    if "area" in slots and not area_ok:
         return "area_slot"
     if not MIN_WORDS <= len(template.split()) <= MAX_WORDS:
         return "words"
@@ -222,7 +246,6 @@ def slot_check(template: str, area_ok: bool) -> str | None:
 
 
 def noun_check(template: str, cap: CapabilitySpec) -> str | None:
-    """Reject a {name} followed by a device noun, and an {area} with no noun for the capability."""
     words = _WORD.findall(template.casefold())
     for before, after in zip(words, words[1:]):
         if before != "{name}" or after not in DEVICE_NOUNS:
@@ -236,14 +259,13 @@ def noun_check(template: str, cap: CapabilitySpec) -> str | None:
 
 
 def timer_check(template: str, cap_name: str) -> str | None:
-    """Reject a timer template that never says timer, so pause or resume alone does not mean a timer."""
     if cap_name == "timers" and not TIMER_WORDS.search(template):
         return "timer_noun"
     return None
 
 
 def template_key(template: str) -> str:
-    text = template.replace("{name}", " slotname ").replace("{area}", " slotarea ")
+    text = template.replace("{name}", " slotname ").replace("{area}", " slotarea ").replace("{value}", " slotvalue ")
     return eval_cases.normalize_utterance(text)
 
 
@@ -301,13 +323,14 @@ def admit(
     seen: set[str],
     banned: set[str],
     counts: Counter,
+    values: bool = False,
 ) -> list[dict[str, Any]]:
     accepted = []
     for raw in candidates:
         counts["candidates"] += 1
         template = " ".join(raw.split())
         reason = (
-            slot_check(template, supports_area(cap, op))
+            slot_check(template, supports_area(cap, op), values)
             or noun_check(template, cap)
             or timer_check(template, cap.name)
         )
@@ -369,9 +392,9 @@ def cmd_write(args: argparse.Namespace) -> int:
     seen: set[str] = set()
     counts: Counter = Counter()
     entries: list[dict[str, Any]] = []
-    for op_key, cap, op in select_operations(args.ops):
+    for op_key, cap, op in select_operations(args.ops, args.values):
         for style in STYLES:
-            prompt = write_prompt(op_key, cap, op, style, args.n)
+            prompt = write_prompt(op_key, cap, op, style, args.n, args.values)
             items = ask(endpoint, prompt, args.temperature, lambda items: bool(items), f"write {op_key}/{style}")
             if items is None:
                 counts["cell_failed"] += 1
@@ -380,7 +403,7 @@ def cmd_write(args: argparse.Namespace) -> int:
             counts["malformed"] += len(items) - len(strings)
             entries += admit(
                 strings, op_key=op_key, cap=cap, op=op, style=style,
-                writer=endpoint.model, seen=seen, banned=banned, counts=counts,
+                writer=endpoint.model, seen=seen, banned=banned, counts=counts, values=args.values,
             )
     write_atomic(args.out, pile_bytes(entries))
     print(f"wrote {len(entries)} templates to {args.out}", file=sys.stderr)
@@ -391,21 +414,22 @@ def cmd_write(args: argparse.Namespace) -> int:
 def cmd_verify(args: argparse.Namespace) -> int:
     endpoint = make_endpoint(args)
     entries = read_pile(args.pile)
-    by_cap: dict[str, list[int]] = {}
+    by_group: dict[tuple[str, bool], list[int]] = {}
     for index, entry in enumerate(entries):
         if entry.get("verify", {}).get("model") == endpoint.model:
             continue
-        by_cap.setdefault(entry["op"].split(".")[0], []).append(index)
+        group = (entry["op"].split(".")[0], "{value}" in entry["template"])
+        by_group.setdefault(group, []).append(index)
     batches = [
-        (cap_name, indexes[start : start + VERIFY_BATCH])
-        for cap_name, indexes in sorted(by_cap.items())
+        (group, indexes[start : start + VERIFY_BATCH])
+        for group, indexes in sorted(by_group.items())
         for start in range(0, len(indexes), VERIFY_BATCH)
     ]
     counts: Counter = Counter()
     try:
-        for number, (cap_name, chunk) in enumerate(batches, 1):
-            templates = [entries[index]["template"] for index in chunk]
-            prompt = verify_prompt(templates, verify_options(cap_name), cap_name)
+        for number, ((cap_name, sampled), chunk) in enumerate(batches, 1):
+            templates = [verifier_text(entries[index]) for index in chunk]
+            prompt = verify_prompt(templates, verify_options(cap_name), cap_name, sampled)
             items = ask(
                 endpoint, prompt, args.temperature,
                 lambda items, size=len(chunk): len(items) == size,
@@ -463,6 +487,43 @@ def cmd_finalize(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_merge(args: argparse.Namespace) -> int:
+    merged_lines: list[str] = []
+    entries: list[dict[str, Any]] = []
+    sources: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for path in args.piles:
+        raw = path.read_text(encoding="utf-8")
+        pile_entries = read_pile(path)
+        for entry in pile_entries:
+            if entry["id"] in seen:
+                raise SystemExit(f"duplicate id {entry['id']} while merging {path}")
+            seen.add(entry["id"])
+            if entry.get("verify", {}).get("agree") is not True:
+                raise SystemExit(f"entry {entry['id']} in {path} lacks verify.agree")
+            entries.append(entry)
+        merged_lines.extend(line for line in raw.splitlines() if line.strip())
+        sources.append({
+            "file": path.name,
+            "sha256": hashlib.sha256(raw.encode("utf-8")).hexdigest(),
+            "count": len(pile_entries),
+            "writers": sorted({entry["writer"] for entry in pile_entries}),
+            "verifiers": sorted({entry["verify"]["model"] for entry in pile_entries}),
+        })
+    data = "".join(line + "\n" for line in merged_lines).encode("utf-8")
+    write_atomic(args.out, data)
+    manifest = {
+        "sha256": hashlib.sha256(data).hexdigest(),
+        "count": len(entries),
+        "per_op": dict(sorted(Counter(entry["op"] for entry in entries).items())),
+        "sources": sources,
+        "created": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    }
+    args.manifest.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    print(f"pile {args.out} sha256={manifest['sha256']} count={manifest['count']}")
+    return 0
+
+
 def add_endpoint_args(parser: argparse.ArgumentParser, no_think: bool) -> None:
     parser.add_argument("--url", default=DEFAULT_URL, help=f"OpenAI-compatible base URL (default {DEFAULT_URL})")
     parser.add_argument("--model", required=True)
@@ -475,12 +536,14 @@ def add_endpoint_args(parser: argparse.ArgumentParser, no_think: bool) -> None:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description=__doc__.splitlines()[0],
+        description="Build the slotted wording pile: writer phrasings, blind verifier agreement, sha-pinned JSONL.",
         epilog=(
             "examples:\n"
             "  build_wording_pile.py write --model QWEN --out pile.jsonl --ops lights.turn_on --n 5\n"
+            "  build_wording_pile.py write --model QWEN --out values.jsonl --values --n 40\n"
             "  build_wording_pile.py verify --model QWEN --pile pile.jsonl\n"
             "  build_wording_pile.py finalize --pile pile.jsonl --out pile.final.jsonl --manifest manifest.json\n"
+            "  build_wording_pile.py merge --piles old.jsonl new.jsonl --out merged.jsonl --manifest merged.manifest.json\n"
             f"default --url is {DEFAULT_URL}; --api-key-env NAME reads the key from that env var"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -492,6 +555,8 @@ def build_parser() -> argparse.ArgumentParser:
     write.add_argument("--out", type=Path, required=True)
     write.add_argument("--ops", help="comma-separated capability.operation names; default all")
     write.add_argument("--n", type=int, default=DEFAULT_N, help="phrasings per cell")
+    write.add_argument("--values", action="store_true",
+                       help="write {value} templates for: " + ", ".join(VALUE_OPS) + " (--ops selects among them)")
     write.add_argument("--temperature", type=float, default=0.9)
     write.set_defaults(func=cmd_write)
 
@@ -507,6 +572,12 @@ def build_parser() -> argparse.ArgumentParser:
     finalize.add_argument("--manifest", type=Path, required=True)
     finalize.add_argument("--seed", type=int, default=1, help="seed for the review sample")
     finalize.set_defaults(func=cmd_finalize)
+
+    merge = sub.add_parser("merge", help="join finalized piles into one pile and manifest")
+    merge.add_argument("--piles", type=Path, nargs="+", required=True)
+    merge.add_argument("--out", type=Path, required=True)
+    merge.add_argument("--manifest", type=Path, required=True)
+    merge.set_defaults(func=cmd_merge)
     return parser
 
 

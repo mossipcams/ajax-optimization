@@ -8,6 +8,26 @@ Since 2026-11, SOLO edit/review come from `hfbench.py` with Pi sampling (T1.0, t
 
 ## Generator trust
 
+### Blind label audit and adversarial counterexample discovery tooling (2026-12-11)
+
+`training/scripts/blind_label_check.py` now has three modes. `audit` (default) keeps its existing CLI and request shape (`temperature: 0`) for existing callers, but `--profile auto` (the new default) detects Anthropic OpenAI-compatible hostnames and omits `temperature`/`top_p`, never sends `response_format`, and supplies `max_tokens: 4096`, so the standard `claude-sonnet-5-5` audit invocation needs no profile flags; `--profile default`/`claude` force either request shape. `--mode discover` has a read-only reviewer (`claude-opus-5-5`) propose typed, bounded synthetic generator slot inputs (validated against the pinned capability registry) from fixed rule text built from the repo's own `generators/audit.py`, `adapters/schema.py`, and `generators/validation.py` sources. The script then runs the real generator entry point (`row_generation.generate_row`) with the local synthetic-only smoke recipe and checks each rendered row with the repository's post-render validation (`validate_serialized_row` plus the pipeline's row rejection, including its script-tool exception and fuzzy-eval overlap guards). Only a reproducible discrepancy between actual generator output and those local checks is written as confirmed, with a stable case id, defect signals, slot input, recipe, seed, and the exact row; invalid inputs, generator rejections, and evaluation errors are kept separately as suspected, and a failed or unparseable API response writes nothing. `--mode replay` re-runs preserved confirmed cases offline with no credentials by regenerating from the stored slot input and re-checking with the current validators; it exits 0 only when every case is resolved, 1 on any persistent case or unusable artifact, and 2 on load or path failures, so it is the check to run after an independent generator fix. The loop is discover, hand-review the confirmed cases, fix the generator independently, replay until exit 0. The audit model stays independent of implementation fixes; the tool never edits the corpus, gates, or gold sets, and confirmed cases are evidence for review, not automatic fixes.
+
+Verified with a mocked OpenAI-compatible server: the standard audit invocation still works against the mock and its request carries `temperature: 0` and bearer auth; with `--profile claude` the request omits sampling fields and sends `max_tokens: 4096`; Anthropic hostname detection accepts `api.anthropic.com`, `platform.claude.com`, and subdomains, and rejects lookalike hosts. Discover through the CLI classified a valid typed slot, an invalid slot, and a non-object candidate correctly (0 confirmed against the real generator; proposals, suspected, and clusters written); a non-JSON model response exited 1 and left existing case files byte-identical. Replay re-ran real generation from a stored case and exited 0 (resolved); with a validator patched in an external throwaway harness (no repo files edited) to report a defect, replay exited 1 (persistent); tampered case ids reported `error` and exit 1, malformed artifacts exit 2 without writing outputs, and aliased or input-overwriting output paths exit 2. Live verification (parent, no provider retry): the exact flag-free audit invocation against `https://api.anthropic.com/v1` with `claude-sonnet-5-5` evaluated 1 sample synthetic text row (1/1, no errors). Live `claude-opus-5-5` discovery returned empty content with provider `finish_reason=content_filter` for the default source bundle, and a separate lighting-only `--rules` attempt also returned no usable JSON; both exited 1 and wrote no case files. Live discovery has not passed yet; the CLI now surfaces the provider `finish_reason` in the discovery error instead of a generic parse failure. Focused suites rerun and passing against the extended script: `training/tests/test_blind_label_check.py` + `training/tests/test_generator_label_audit.py`, 19 tests, 19 passed. No confirmed defect in the real generator or corpus has been found by this tooling yet; any future confirmed case must be reviewed before any generator change.
+Live audit failure found and fixed (2026-12-12): the first real `claude-sonnet-5-5` audit run of the v22 corpus (PR #90, commit 66ef7ba) returned HTTP 400 on all 147 requests with `tools.4.function.parameters: input_schema does not support oneOf, allOf, or anyOf at the top level`. Root cause: the sampled v22 rows carry 971 tool-schema occurrences whose `parameters` schema uses a top-level `anyOf` (all on `HassStartTimer`/`HassDecreaseTimer`, each combining `type`/`properties`/`required` with variant branches), and Anthropic's OpenAI-compatible layer rejects any top-level composition keyword in a tool `input_schema`. A parent-side pilot with a real Sonnet request confirmed the fix encoding: keep `type`, `properties`, `required`, and every other original root constraint in place, move only the top-level composition keywords (plus an original top-level `$ref` when present, alongside the composition) into a `$defs` entry named `anthropic_root` (renamed on collision), and apply it through a root-level `$ref`; a root reduced to only `$ref`/`$defs` drops `type` and the live API rejects it with `tools.4.function.parameters.type: Field required`. The pilot request with this exact shape succeeded and evaluated sample row #76 as `tool_calls` against `tool_calls` gold. The script now applies that composition-only relocation inside the Anthropic request envelope only (shallow copies; stored row tools are never mutated; tool names, inputs, and all validation constraints preserved; non-Anthropic requests unchanged). Verified with an ephemeral mock/JSONSchema regression check (no repo test edits): red case shows the original top-level `anyOf` schemas trip the rejection rule, converted schemas have no top-level composition, the actual serialized Anthropic request body keeps `type`/`properties` at the outer root (not just JSONSchema equivalence), `Draft202012Validator` accepts/rejects identical instances for original vs converted schemas across valid, invalid, `$ref`-with-`$defs`, and `$defs`-collision cases, and the mocked request shows conversion only on the Anthropic envelope; the existing focused suites (19 tests) and `git diff --check` pass. No live API rerun was done for the correction; the parent verifies the live first row and runs the bulk audit asynchronously. Live Opus discovery still returned provider `finish_reason=content_filter` with no case files written, so the discovery path remains unverified live; the 500-row Sonnet audit rerun is pending on this fix.
+
+### v22: batch1 generator knobs, 2026-12-11
+Model: LFM2.5-350M, 350m profile (2 epochs, 4226 steps). Dataset 20261210T195218Z-2b469083, generated with full_sft_v18_compact_batch1.yaml (lamp_alias_lamps_only, generic_noun_extended, appliance_plug, HA-valid colours; generator commit a04163a). Scored Q4_K_M on GPU (homellm_native harness, llama.cpp b13024 Vulkan, temp 0).
+
+| Checkpoint | Promotion (530) | Probes (802) |
+|---|---|---|
+| v21 final (traj-4226) | 462 | 649 |
+| v22 final (4226) | 478 | 699 |
+| v22 best promotion (2800, 3200) | 481 | 702 / 696 |
+
+Final vs final, paired: promotion +31/-15 (light_fan_settings +14/-1, ordinary +6/-1, aliases +3/-0; media 0/-3, unavailable +2/-4, timers 0/-2), probes +69/-19 (light_fan_settings +51/-1). Flags: wrong_domain 4 -> 0; tool_call_on_unavailable 17 -> 19; wrong_target_area 4 -> 5. v22 plateaus from about step 2400 (480 +/- 1).
+
+The batch1 canary failed on the 1.2-epoch profile (malformed output 0.083 > 0.05, warmup ends at step 253) and passed on the 2-epoch profile (16/24).
+
 ### SaySo eval pin bump exposes generator collisions (2026-11-18)
 SaySo pin bumped 7d77105 -> f854c8c. The promotion eval grew from 120 to 530 cases. The new
 `realistic_generated` cases are short, template-shaped commands (294 of 690 distinct prompts have 5 or fewer tokens).
@@ -22,6 +42,84 @@ Fix: area-scenario retries now test exact and fuzzy overlap on the finalized utt
 swapped (satellite-lights, lamp, vacuum-dock, timer-name and restore-volume phrasings). Thresholds are unchanged
 (exact match, Jaccard 0.8). All candidates generated before this change are unverified and must be regenerated under
 the new gates.
+
+### Generator tooling and measurements, v21 (2026-12-10)
+Model: v21 final checkpoint traj-4226, Q4_K_M. Training sample: 10,000-row core of the v21 corpus. Eval: promotion 530 cases and probe set 802 cases.
+
+Pass rate by how the user refers to the device (promotion / probes):
+
+| Reference | Promotion | Probes |
+|---|---|---|
+| Exact entity name spoken | 245/258 (95.0%) | 486/527 (92.2%) |
+| Name not spoken (alias or generic words) | 134/162 (82.7%) | 65/161 (40.4%) |
+| Name not spoken, probes without lamp-tagged cases | — | 53/78 (67.9%) |
+
+Lamp-tagged cases drive most of the probe gap for unnamed references.
+
+By tool, promotion and probes combined:
+
+| Tool | Exact name spoken | Name not spoken |
+|---|---|---|
+| HassLightSet | 226/261 (86.6%) | 7/83 (8.4%) |
+| HassFanSetSpeed | 11/11 | 8/29 (27.6%) |
+| HassTurnOn | 177/180 (98.3%) | 50/59 (84.7%) |
+| HassTurnOff | 203/204 (99.5%) | 43/53 (81.1%) |
+
+Light and fan calls fail most when the name is not spoken.
+
+Training share of named tool calls where the name is not spoken (v21 sample, 6,693 named calls: exact name 75.7%, listed alias 4.8%, generic 19.5%): HassLightSet 7.1%, HassFanSetSpeed 9.2%, HassTurnOn 25.0%, HassTurnOff 34.9%.
+
+Same measure on combined-batch corpus 20261210T195218Z-2b469083 (27,168 named calls: exact name 68.9%, listed alias 6.7%, generic 24.5%): HassLightSet 26.3%, HassFanSetSpeed 58.8%.
+
+The combined batch has a larger unnamed share than the v21 sample for both tools.
+
+Wording effect among exact-name cases (utterance skeleton present in the 10,000-row training sample vs absent):
+
+| Set | Skeleton present | Skeleton absent |
+|---|---|---|
+| Promotion | 77/78 (98.7%) | 168/180 (93.3%) |
+| Probes | 196/204 (96.1%) | 290/323 (89.8%) |
+
+Exact-name cases pass more often when their skeleton appears in training.
+
+Act share among generic references per capability (v21 sample, act / clarify, act share):
+
+| Capability | Act / clarify | Act share |
+|---|---|---|
+| lights | 404/61 | 0.869 |
+| fans | 122/92 | 0.570 |
+| switches | 84/30 | 0.737 |
+| media_players | 420/39 | 0.915 |
+| climate | 27/16 | 0.628 |
+
+Fans have the lowest act share of the five capabilities, and climate is second lowest.
+
+`real_shape_rate` 1.0 on a 1,000-row sample of the v18 compact recipe, quota floors scaled down:
+
+| Device-list feature | Knob on | Knob off |
+|---|---|---|
+| Area named Bedroom | 793 | 117 |
+| Name ending in " 2" | 713 | 6 |
+| Appliance-named switch | 300 | 1 |
+| Model-style name | 761 | 0 |
+
+Exact name spoken, share of named calls: 77.0% on, 77.1% off. Default output with the knob off is byte-identical to the previous code on the same 1,000-row sample.
+
+The knob changes which device names appear in device lists, not how users refer to devices.
+
+Public Home Assistant entity registries on GitHub (186 files found by code search): 23 homes with 10 or more controllable non-demo entities, 520 entities, no user-set aliases.
+
+These homes have no user-set aliases, so they are not used as training homes.
+
+Intents dev set (OHF-Voice/intents `tests/en` at revision deb0cc8c, 798 cases, 62 homes): pinned scorer 451/798 (56.5%). Scored by whether the same devices and values are affected: 474/711 (66.7%), with 87 cases skipped because their gold call matches no device under the scorer's simple matching. By target type under that measure: named device 193/242 (79.8%), area or floor 77/122 (63.1%), timers 204/245 (83.3%), timers identified by their duration (start_hours, start_minutes) 0/102. Before the builder's labels were aligned with the existing cases (literal Home Assistant slots, 957 cases) the harness scored 450/957 (47.0%).
+
+The set measures Home Assistant's own grammar with unseen device names; the generator already uses the same project's sentence templates as seed wording.
+
+Blind label check, 200 rows of the v21 10,000-row sample, teacher qwen4-35b-a3b, seed 20261210, no request errors: act-versus-text agreement 179/200 (89.5%), same devices and values 131/200 (65.5%). By family under the same-devices-and-values measure: ordinary 80/114, junk 20/29, area 3/10, clarify 1/7, follow_up 7/7, status 7/7. Disagreement kinds: teacher acts where the gold label asks or declines 20, different tool 33, same tool on other devices 10, same devices with other values 5.
+
+Most disagreements come from the teacher's own conventions (it looks up state instead of asking, and returns empty timer arguments), so the check is a list of rows to review, not a pass or fail gate.
+
+Wording pile v3 (`training/configs/piles/wording_v3.jsonl`, sha256 cabfae63603febb8a909d667a428da9076df55967154b1b87626825d92ce2dd9): wording_v2's 1,934 templates plus 884 value templates written and verified by qwen4-35b-a3b. Writer: 1,399 candidates, 931 kept after filters (290 duplicates, 90 area-noun, 87 slot, 1 doubled noun); verifier: 884 agree, 28 disagree, 17 unnatural, 2 failed. Per op: lights.set_brightness 174, media_players.volume_set 168, lights.set_color 160, fans.set_speed 159, climate.set_temperature 118, covers.set_position 105. Build time: write 9 min 14 s, verify 50 s. A 1,000-row sample of the v18 compact recipe with this pile generated with every validation check passing; 175 of 1,000 rows were identical to the wording_v2 sample at the same position, so changing the pile reshuffles the corpus and is not a row-for-row comparison.
 
 ## SaySo trainer
 

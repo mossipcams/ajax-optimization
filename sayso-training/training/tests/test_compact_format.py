@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -31,20 +32,9 @@ STATIC_CONTEXT = "\n".join(
     ]
 )
 
-AREA_CONTEXT = "\n".join(
-    [
-        "Area context:",
-        "satellite_area: none",
-        "target_area: Kitchen",
-        "target_area_source: explicit",
-    ]
-)
-
 
 def _canonical_row() -> dict:
-    system = "\n".join(
-        ["You are SaySo, a local Home Assistant voice agent.", STATIC_CONTEXT, AREA_CONTEXT]
-    )
+    system = STATIC_CONTEXT
     return {
         "messages": [
             {"role": "system", "content": system, "train_on_turn": False},
@@ -101,11 +91,15 @@ def _canonical_row() -> dict:
 def test_system_prompt_matches_sayso_compact_render() -> None:
     row = _canonical_row()
     converted = compact_training_row(row)
-    devices = home_from_static_context(row["messages"][0]["content"])["entities"]
-    expected = compact_prompt.render_system_prompt(devices, AREA_CONTEXT)
+    home = home_from_static_context(row["messages"][0]["content"])
+    expected = compact_prompt.render_system_prompt(
+        home, compact_prompt.current_date_line(datetime(2026, 1, 1, 12, 0))
+    )
     assert converted["messages"][0]["content"] == expected
-    assert "also called: kitchen lights" in expected
-    assert "Bob's Lamp" in expected
+    assert "light.kitchen_counter_lights 'Kitchen Counter Lights' = unknown;" in expected
+    assert "light.kitchen_counter_lights 'kitchen lights' = unknown;" in expected
+    assert "light.bob_s_lamp 'Bob's Lamp'" in expected
+    assert "## Area: Kitchen" in expected
 
 
 def test_compact_training_row_plain_names_and_specs() -> None:
@@ -129,20 +123,11 @@ def test_compact_training_row_plain_names_and_specs() -> None:
     ]
 
 
-def test_row_without_area_context_block_raises() -> None:
-    row = _canonical_row()
-    system = row["messages"][0]["content"]
-    row["messages"][0]["content"] = system[: -len(AREA_CONTEXT)].rstrip("\n")
-    with pytest.raises(ValueError, match="Area context"):
-        compact_training_row(row)
-
 
 @pytest.mark.slow
 def test_export_cli_writes_compact_views(tmp_path: Path) -> None:
     row = json.loads(SMOKE_CANONICAL.read_text(encoding="utf-8").splitlines()[0])
-    system = row["messages"][0]["content"]
-    row["messages"][0]["content"] = "\n".join([system, AREA_CONTEXT])
-    fixture = tmp_path / "smoke_with_area.jsonl"
+    fixture = tmp_path / "smoke.jsonl"
     fixture.write_text(json.dumps(row, ensure_ascii=False) + "\n", encoding="utf-8")
     out = tmp_path / "rendered_compact.jsonl"
     cmd = [
@@ -160,8 +145,8 @@ def test_export_cli_writes_compact_views(tmp_path: Path) -> None:
     lines = out.read_text(encoding="utf-8").strip().splitlines()
     assert lines
     rendered = json.loads(lines[0])
-    assert compact_prompt._INTRO[0] in rendered["instruction"]
-    assert "Area context:" in rendered["instruction"]
+    assert compact_prompt._PERSONA in rendered["instruction"]
+    assert compact_prompt._DEVICES_HEADER in rendered["instruction"]
 
 
 def test_render_compact_v18_config_selects_compact_format() -> None:

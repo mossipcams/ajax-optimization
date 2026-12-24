@@ -55,7 +55,20 @@ class GeneratorConfig:
     grounding_rate: float = 0.0
     discrimination_rate: float = 0.0
     bare_name_rate: float = 0.0
+    real_shape_rate: float = 0.0
+    floor_word_name_rate: float = 0.0
     switch_spoken_as_light_rate: float = 0.0
+    shared_word_disambig_rate: float = 0.0
+    appliance_plug_rate: float = 0.0
+    generic_noun_extended_rate: float = 0.0
+    colour_vocab_extended_rate: float = 0.0
+    lamp_alias_lamps_only: bool = False
+    absent_device_rate: float = 0.0
+    absent_device_type_share: float = 0.0
+    unique_reference_rate: float = 0.0
+    alias_shared_head_rate: float = 0.0
+    clean_area_elsewhere_rate: float = 0.0
+    prefix_named_timer_rate: float = 0.0
     area_distribution_path: Path | None = None
     min_positive_per_operation: int = 1
     min_positive_per_tool: int = 1
@@ -87,7 +100,18 @@ class GeneratorConfig:
             "grounding_rate",
             "discrimination_rate",
             "bare_name_rate",
+            "real_shape_rate",
+            "floor_word_name_rate",
             "switch_spoken_as_light_rate",
+            "shared_word_disambig_rate",
+            "appliance_plug_rate",
+            "generic_noun_extended_rate",
+            "colour_vocab_extended_rate",
+            "absent_device_type_share",
+            "unique_reference_rate",
+            "alias_shared_head_rate",
+            "clean_area_elsewhere_rate",
+            "prefix_named_timer_rate",
             "stt_log_rate",
             "min_behavior_share",
         ):
@@ -122,6 +146,12 @@ class GeneratorConfig:
             if not 0.0 <= share <= 1.0:
                 raise ValueError(f"wording_pile.share must be within [0, 1], got {share}")
             set_wording_pile(self.wording_pile)
+        from generators.homes import set_floor_word_name_rate
+
+        set_floor_word_name_rate(self.floor_word_name_rate)
+        from generators.gold import set_clean_area_elsewhere_rate
+
+        set_clean_area_elsewhere_rate(self.clean_area_elsewhere_rate)
 
     def scaled_floor(self, floor: int) -> int:
         if floor > 0 and self.recipe_count and 0 < self.count < self.recipe_count:
@@ -217,7 +247,20 @@ class GeneratorConfig:
             grounding_rate=float(raw.get("grounding", {}).get("rate", 0.0)),
             discrimination_rate=float(raw.get("discrimination", {}).get("rate", 0.0)),
             bare_name_rate=float(gen.get("bare_name_rate", 0.0)),
+            real_shape_rate=float(gen.get("real_shape_rate", 0.0)),
+            floor_word_name_rate=float(gen.get("floor_word_name_rate", 0.0)),
             switch_spoken_as_light_rate=float(raw.get("switch_spoken_as_light", {}).get("rate", 0.0)),
+            shared_word_disambig_rate=float(gen.get("shared_word_disambig_rate", 0.0)),
+            appliance_plug_rate=float(gen.get("appliance_plug_rate", 0.0)),
+            generic_noun_extended_rate=float(gen.get("generic_noun_extended_rate", 0.0)),
+            colour_vocab_extended_rate=float(gen.get("colour_vocab_extended_rate", 0.0)),
+            lamp_alias_lamps_only=bool(gen.get("lamp_alias_lamps_only", False)),
+            absent_device_rate=float(gen.get("absent_device_rate", 0.0)),
+            absent_device_type_share=float(gen.get("absent_device_type_share", 0.0)),
+            unique_reference_rate=float(gen.get("unique_reference_rate", 0.0)),
+            alias_shared_head_rate=float(gen.get("alias_shared_head_rate", 0.0)),
+            clean_area_elsewhere_rate=float(gen.get("clean_area_elsewhere_rate", 0.0)),
+            prefix_named_timer_rate=float(gen.get("prefix_named_timer_rate", 0.0)),
             area_distribution_path=area_distribution_path,
             recipe_count=int(raw.get("count", 0)),
             min_positive_per_operation=int(coverage.get("min_positive_per_operation", 1)),
@@ -260,6 +303,7 @@ class GeneratorConfig:
             "grounding_rate": self.grounding_rate,
             "discrimination_rate": self.discrimination_rate,
             "bare_name_rate": self.bare_name_rate,
+            "real_shape_rate": self.real_shape_rate,
             "switch_spoken_as_light_rate": self.switch_spoken_as_light_rate,
             "area_distribution_path": str(self.area_distribution_path)
             if self.area_distribution_path
@@ -281,6 +325,30 @@ class GeneratorConfig:
             }
         if self.pair_rates:
             data["pair_rates"] = self.pair_rates
+        if self.shared_word_disambig_rate:
+            data["shared_word_disambig_rate"] = self.shared_word_disambig_rate
+        if self.appliance_plug_rate:
+            data["appliance_plug_rate"] = self.appliance_plug_rate
+        if self.generic_noun_extended_rate:
+            data["generic_noun_extended_rate"] = self.generic_noun_extended_rate
+        if self.colour_vocab_extended_rate:
+            data["colour_vocab_extended_rate"] = self.colour_vocab_extended_rate
+        if self.lamp_alias_lamps_only:
+            data["lamp_alias_lamps_only"] = True
+        if self.absent_device_rate:
+            data["absent_device_rate"] = self.absent_device_rate
+        if self.absent_device_type_share:
+            data["absent_device_type_share"] = self.absent_device_type_share
+        if self.unique_reference_rate:
+            data["unique_reference_rate"] = self.unique_reference_rate
+        if self.floor_word_name_rate:
+            data["floor_word_name_rate"] = self.floor_word_name_rate
+        if self.alias_shared_head_rate:
+            data["alias_shared_head_rate"] = self.alias_shared_head_rate
+        if self.clean_area_elsewhere_rate:
+            data["clean_area_elsewhere_rate"] = self.clean_area_elsewhere_rate
+        if self.prefix_named_timer_rate:
+            data["prefix_named_timer_rate"] = self.prefix_named_timer_rate
         if self.ordinary_ops:
             data["ordinary_ops"] = [f"{cap}.{op}" for cap, op in self.ordinary_ops]
         if self.prompt_format != "sayso":

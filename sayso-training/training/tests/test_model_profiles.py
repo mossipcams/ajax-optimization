@@ -11,7 +11,7 @@ ROOT = Path(__file__).resolve().parents[2]
 SMALL_230M = ["--model", "/workspace/host/lfm/models/LFM2.5-230M-Base", "--lr", "5e-5", "--warmup-ratio", "0.1",
               "--batch", "1", "--accum", "32"]
 SMALL_350M = ["--model", "/workspace/host/lfm/models/LFM2.5-350M-Base-sayso", "--lr", "2e-5",
-              "--warmup-ratio", "0.1", "--batch", "1", "--accum", "18", "--merge-views"]
+              "--warmup-ratio", "0.1", "--batch", "1", "--accum", "18", "--merge-views", "--cutoff", "9216"]
 
 
 @pytest.fixture()

@@ -80,8 +80,8 @@ edits = [
      f"DEFAULT_MODEL_URL = {wrapped}"),
     (r'DEFAULT_MODEL_FILENAME = "[^"]*"',
      f'DEFAULT_MODEL_FILENAME = "{filename}"'),
-    (r'DEFAULT_MODEL_SHA256: str \| None = (?:None|"[^"]*")',
-     f'DEFAULT_MODEL_SHA256: str | None = "{sha}"'),
+    (r'DEFAULT_MODEL_SHA256: str \| None = (?:None|"[^"]*"|\(\s*"[^"]*"\s*\))',
+     f'DEFAULT_MODEL_SHA256: str | None = (\n    "{sha}"\n)'),
 ]
 for pattern, replacement in edits:
     source, count = re.subn(pattern, replacement, source, count=1)
@@ -91,7 +91,7 @@ for pattern, replacement in edits:
 if dry == "1":
     print("    (dry run) would write:")
     for line in source.splitlines():
-        if "DEFAULT_MODEL_" in line or line.strip().startswith('"https://github.com'):
+        if "DEFAULT_MODEL_" in line or sha in line or line.strip().startswith('"https://github.com'):
             print("      " + line)
 else:
     open(const_path, "w").write(source)

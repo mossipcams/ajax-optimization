@@ -124,9 +124,12 @@ with the profile recipe below. The full run also passes `--promotion-record`. Ev
   | Profile | Base model (`trainer_model` basename) | `lr` | `warmup_ratio` | `batch` | `accum` | `extra_args` |
   |---|---|---|---|---|---|---|
   | `230m` (default) | `LFM2.5-230M-Base` | `5e-5` | `0.1` | `1` | `32` | none |
-  | `350m` | `LFM2.5-350M-Base-sayso` | `2e-5` | `0.1` | `1` | `18` | `--merge-views` |
+  | `350m` | `LFM2.5-350M-Base-sayso` | `2e-5` | `0.1` | `1` | `18` | `--merge-views --cutoff 9216` |
 
   Batch 1 with accumulation is used because batch 8 x accum 4 measured 23% slower per step on the 7900 XTX; ROCm SDPA has no flash kernel with a padding mask.
+  The `350m` `--cutoff 9216` covers the v20 champion corpus (longest row 8250 tokens, above the trainer
+  default 8192) with headroom for a regenerated corpus. Packing is off, so rows under the cutoff are never
+  truncated; the cutoff only gates admission (and eval-row filtering), leaving the model recipe unchanged.
 
 - **Trainer:** the trainer is full-parameter (`AutoModelForCausalLM.from_pretrained`, no adapter) with BF16 weights and
   compute (`dtype=torch.bfloat16`, `bf16=True`) and no FP32 master weights (`float32_mixed_precision` not set).
@@ -202,7 +205,9 @@ with the profile recipe below. The full run also passes `--promotion-record`. Ev
 - **Outputs / notes:** publishing targets releases in the upstream repo and leaves that submodule
   checkout dirty for a separate upstream review; it does not update the recorded gitlink. Promotion,
   deployment, and shipping are distinct decisions — record which applies; never infer promotion from
-  the fact that a model is serving or published.
+  the fact that a model is serving or published. The `DEFAULT_MODEL_SHA256` rewrite accepts the
+  single-line and the parenthesized form and writes the parenthesized form. Current training champion:
+  SaySo LFM v20 350M (`eval.champion`, manual override 2026-12-09, release `model-v5`).
 
 ## Changing an invariant
 
@@ -280,20 +285,40 @@ direction rather than proceeding.
     tree and the same `vendor/SaySo` gitlink (`sayso_commit`) as the snapshot. Defined by
     `check_trainable` in `training/dataset_gates.py` and the call in `cmd_train` in `sayso`.
 
-18. **Prompt contract: the generator renders SaySo's compact prompt (user-approved 2026-12-08).** A generation
+18. **Prompt contract: generation draws the sayso corpus and converts at emit (`compact_v2`, SaySo #244, user-approved 2026-12-08).** A generation
     config with `prompt_format: compact` (`training/configs/generation/full_sft_v18_compact.yaml`, the
-    `GENERATION_CONFIG` default) renders every canonical row's system message with SaySo's
-    `compact_prompt.render_system_prompt` over the structured home, using the device set the SaySo eval's
-    `_compact_devices` builds (exposed and context entities, excluding the calendar and script domains),
-    and SaySo's `render_area_context` for the area block. Emitted rows carry plain tool names that map to
-    `ALLOWED_HASS_TOOLS`, plain tool names in tool calls and tool results, and `metadata.contract:
-    compact_v1`; `validate_emitted_row` rejects any other shape. Rows from a `prompt_format` absent or
-    `sayso` config keep the `Static Context` system prompt and `metadata.contract: production_v3`, so the
-    champion corpus reproduces byte-identically. Export applies no conversion to compact rows: `./sayso run`
-    exports without a render config. The `prompt_format: compact` export hook (`compact_format.py`) is kept
-    for sayso-format corpora. Defined by `prompt_format` in `training/generators/config.py`,
-    `compact_system_prompt` and `emit_compact_row` in `training/generators/context.py`, and
-    `validate_emitted_row` in `training/generators/validation.py`.
+    `GENERATION_CONFIG` default) generates byte-identical rows to the same recipe without
+    `prompt_format`: every generation-time decision (area-slice classification that reads the Area
+    context, token-budget fast path, dedup, allocation) sees the sayso `Static Context` rendering, and
+    `prompt_contract()` stays `production_v3` during generation. Only at emit does `run_build` convert
+    each row through `generators.context.emit_compact_row` (`homellm_format.homellm_training_row`;
+    `training/compact_format.py:compact_training_row` is the same function), which renders the trained
+    home-llm prompt with the vendored SaySo's `compact_prompt.render_system_prompt` (SaySo PR #244,
+    pinned `f186ba3`), the exact home-llm prompt the
+    v18 model was trained on: the persona line `You are 'Al', ...`, a `Devices:` list with no-area lines
+    `entity_id 'Name' = state[;attr...]`, `## Area: X` groups, the pinned date line `The current time and
+    date is 12:00 PM on Thursday January 01, 2026` (`compact_prompt.current_date_line(datetime(2026, 1, 1,
+    12, 0))`), and `User instruction:`. Messages are `[system, user]` with no `Area context:` block; tools
+    go through `compact_prompt.plain_tool_specs`. The generator's device set keeps the v18 training shape
+    (home entities plus context entities, excluding the calendar and script domains, states rendered
+    `unknown`), which differs from SaySo eval goldens (raw entities) by user decision. Emitted rows carry
+    plain tool names that map to `ALLOWED_HASS_TOOLS`, plain tool names in tool calls and tool results, and
+    `metadata.contract: compact_v2`; `validate_emitted_row` rejects any other shape. Rows from a
+    `prompt_format` absent or `sayso` config keep the `Static Context` system prompt and
+    `metadata.contract: production_v3`, so the champion corpus reproduces byte-identically. Export applies
+    no conversion to compact rows: `./sayso run` exports without a render config. The `prompt_format:
+    compact` export hook (`compact_format.py`) is kept for sayso-format corpora.
+    `training/homellm_format.py` delegates to the vendored renderer, and
+    `training/tests/test_compact_goldens.py` asserts the vendored runner reproduces a committed sample of
+    the home-llm goldens and that same-seed generation matches the homellm conversion row for row. Defined by
+    `prompt_format` in `training/generators/config.py`, `compact_home` and `compact_system_prompt` and
+    `emit_compact_row` in `training/generators/context.py`, and `validate_emitted_row` in
+    `training/generators/validation.py`.
+
+    Pipeline evals (canary, checkpoint selection and release) render the candidate with its generation
+    config's `prompt_format` and the champion with the champion record's `prompt_format` (default `sayso`).
+    `training_paths.configure()` registers the SaySo integration modules without Home Assistant, so eval
+    entry points can import `evals.runner`.
 
 ## Guard rails
 

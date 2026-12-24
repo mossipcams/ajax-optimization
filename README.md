@@ -4,7 +4,7 @@ Production now serves **Qwen4-35B-A3B unsloth UD-IQ4_XS-d2t-mtp1207** (official 
 
 The prod right before the Qwen4 switch was Qwen3.8-27B-pi on llama.cpp Vulkan (2 slots, unified 163840 context, q8_0 KV); that is the rollback target above. Before it, prod from 2026-12-02 until about 2026-12-03 was Inkling-2-Mini (pi-adapted) on the Nib engine (Chromadera/nib v0.4.1 plus
 `patches/0011`-`0016`) with a DFlash 2 drafter on ROCm, before Qwen3.8-27B-pi returned. Earlier stacks are kept as history and describe previous production, not the current one: Swift-1.5 Qwen3.8-27B Q4_K_M + MTP draft + ngram-mod on RADV.
-The repository also hosts [SaySo training and wake tooling](sayso-training/README.md).
+The repository also hosts [SaySo training and wake tooling](sayso-training/README.md). `sayso-training/training/scripts/blind_label_check.py` covers SaySo corpus label auditing with Claude Sonnet, read-only adversarial discovery of generator counterexamples with Claude Opus, and offline replay of preserved confirmed cases after an independent fix; commands and artifact meanings are in `sayso-training/README.md`.
 
 Serving goal: maximum decode tok/s inside a fixed layout. Current layout: 4 slots sharing a unified 262144-token context (64K per slot, `--kv-unified`), q4_0 K/V cache (target and MTP draft), all layers on GPU, since 2026-12-10 about 5:20 PM CT. The GPU-only rule holds except explicit user-approved exceptions: the n-gram/Engram table (`per_layer_token_embd`) and the prompt cache stay in host RAM (the n-gram table via `--override-tensor per_layer_token_embd=CPU --lazy-mode on`). Qwen3.8-27B-pi ran 2 slots sharing 163840; Inkling-2-Mini on Nib and Swift-1.5 used 1 slot with the full 163840 context.
 
