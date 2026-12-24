@@ -1,38 +1,19 @@
 # Ajax Optimization
 
-Production now serves **Qwen4-35B-A3B unsloth UD-IQ4_XS-d2t-mtp1207** (official Qwen4 MTP update on the draft-vocab-trimmed UD-IQ4_XS) on llama.cpp Vulkan (image `sayso/llama.cpp:b13024-d2t-fuse-vulkan` = upstream build b13024 plus `patches/0021` and `patches/0022`), on a single AMD RX 7900 XTX. See the 2026-12-04 through 2026-12-08 entries in `docs/RESULTS.md`.
+Production now serves **Muse Glimmer 1.5 30B** on llama.cpp Vulkan (image `sayso/llama.cpp:b13681-glimmer4-vulkan` = upstream build b13681 plus `patches/0025`, `patches/0026`, `patches/0027` and `patches/0028`, applied in that order), on a single AMD RX 7900 XTX. Live since 2026-12-24 8:07 AM CT; see the 2026-12-24 entry in `docs/RESULTS.md`.
 
-The prod right before the Qwen4 switch was Qwen3.8-27B-pi on llama.cpp Vulkan (2 slots, unified 163840 context, q8_0 KV); that is the rollback target above. Before it, prod from 2026-12-02 until about 2026-12-03 was Inkling-2-Mini (pi-adapted) on the Nib engine (Chromadera/nib v0.4.1 plus
+The prod right before the Glimmer switch was Qwen4-35B-A3B Ora (unsloth UD-IQ4_XS-d2t-mtp1207) on llama.cpp Vulkan, profile `qwen4-35b-a3b-ora.yml`; switching back is `gpu stop`, repoint the symlink to that profile, `gpu serve`. Before Qwen4, prod was Qwen3.8-27B-pi on llama.cpp Vulkan (2 slots, unified 163840 context, q8_0 KV), and before it, prod from 2026-12-02 until about 2026-12-03 was Inkling-2-Mini (pi-adapted) on the Nib engine (Chromadera/nib v0.4.1 plus
 `patches/0011`-`0016`) with a DFlash 2 drafter on ROCm, before Qwen3.8-27B-pi returned. Earlier stacks are kept as history and describe previous production, not the current one: Swift-1.5 Qwen3.8-27B Q4_K_M + MTP draft + ngram-mod on RADV.
+
 The repository also hosts [SaySo training and wake tooling](sayso-training/README.md). `sayso-training/training/scripts/blind_label_check.py` covers SaySo corpus label auditing with Claude Sonnet, read-only adversarial discovery of generator counterexamples with Claude Opus, and offline replay of preserved confirmed cases after an independent fix; commands and artifact meanings are in `sayso-training/README.md`.
 
-Serving goal: maximum decode tok/s inside a fixed layout. Current layout: 4 slots sharing a unified 262144-token context (64K per slot, `--kv-unified`), q4_0 K/V cache (target and MTP draft), all layers on GPU, since 2026-12-10 about 5:20 PM CT. The GPU-only rule holds except explicit user-approved exceptions: the n-gram/Engram table (`per_layer_token_embd`) and the prompt cache stay in host RAM (the n-gram table via `--override-tensor per_layer_token_embd=CPU --lazy-mode on`). Qwen3.8-27B-pi ran 2 slots sharing 163840; Inkling-2-Mini on Nib and Swift-1.5 used 1 slot with the full 163840 context.
+Serving goal: maximum decode tok/s inside a fixed layout. Current layout: 4 slots sharing a unified 262144-token context (64K per slot, `--kv-unified`), f16 K/V cache, all layers on GPU, about 20.1 GiB VRAM used, `--batch-size 512`, `--spec-type draft-dflash`, `--spec-draft-n-max 7`, `--ctx-checkpoints 8`, `--cache-ram 4096`, no mmproj. Environment: `LLAMA_SPEC_VERIFY_COLS=16`, `GGML_VK_Q4K_GROUP256=1` (only valid for the Glimmer target and drafter files; see the 0027 warning in the Layout table). The GPU-only rule holds except explicit user-approved exceptions: the prompt cache stays in host RAM (`--cache-ram 4096`). Qwen3.8-27B-pi ran 2 slots sharing 163840; Inkling-2-Mini on Nib and Swift-1.5 used 1 slot with the full 163840 context.
 
-## Current prod layout (Qwen4-35B-A3B)
+## Current prod layout (Muse Glimmer 1.5 30B)
 
-Since 2026-12-04 5:46 PM CT; since 2026-12-10 about 5:20 PM CT the layout is 4 slots sharing a unified 262144-token context (64K per slot) with q4_0 K/V cache (target and MTP draft). Image `sayso/llama.cpp:b13024-d2t-fuse-vulkan` (upstream llama.cpp b13024 plus `patches/0021-qwen4exp-mtp-d2t.patch` and `patches/0022-vulkan-hc-post-sigmoid-scale-fusion.patch`); the b12977 `ggml-b12977-vulkan` image is history in the 2026-12-04 entry of `docs/RESULTS.md`. Weights: model dir UD-IQ4_XS-d2t-mtp1207, a draft-vocab-trimmed copy of Qwen4-35B-A3B unsloth UD-IQ4_XS with the official Qwen4 MTP weights grafted in — a 19.1 GiB GPU shard plus a 10.7 GiB n-gram/Engram table shard. VRAM 23271 MiB at load.
-Host profile `/srv/llm/sayso/scripts/llm-host/profiles/qwen4-35b-a3b.yml`, activated by the symlink `/srv/llm/run/llama-compose.active`, then `gpu serve`:
+Live since 2026-12-24 8:07 AM CT, moved from Qwen4-35B-A3B Ora around 2026-12-22/23. Image `sayso/llama.cpp:b13681-glimmer4-vulkan` (upstream llama.cpp b13681 plus `patches/0025-vulkan-q4k-cm1-few-columns.patch`, `patches/0026-server-draft-length-by-load.patch`, `patches/0027-vulkan-q4k-group256.patch` and `patches/0028-server-keep-oldest-checkpoint.patch`, applied in that numeric order). Model dir `/srv/llm/nvme/models/muse-glimmer-1.5`: Meta `meta-models/Muse-Glimmer-1.5-30B-GGUF` file `Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` (14.6 GiB) plus `dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`, a DFlash-2 drafter (1.75 GiB); no mmproj (`--no-mmproj`). Layout `--ctx-size 262144 --parallel 4 --kv-unified`, f16 KV, about 20.1 GiB VRAM used. Sampling temp 1.0, top_p 0.95, top_k 64, `--reasoning-effort high`. Chat template `chat_template.pi.jinja` is Meta's template with Pi efforts minimal/none/off mapped to low (the stock template raises on anything but low/medium/high/xhigh). Measured results in `docs/RESULTS.md`.
 
-```bash
-ln -sfn /srv/llm/sayso/scripts/llm-host/profiles/qwen4-35b-a3b.yml /srv/llm/run/llama-compose.active
-gpu serve
-```
-
-Rollback to the previous Qwen3.8-27B-pi profile:
-
-```bash
-gpu stop
-ln -sfn /srv/llm/sayso/scripts/llm-host/profiles/qwen3.8-27b-pi.yml /srv/llm/run/llama-compose.active
-gpu serve
-```
-
-Key layout flags: `--override-tensor per_layer_token_embd=CPU`, `--lazy-mode on` (the n-gram table stays in host RAM, an explicit user-approved exception to the GPU-only rule), `--no-mmproj`, `-ngl 99`, `-fa on`, q4_0 KV (main and draft), `--ubatch-size 256`, `--ctx-size 262144 --parallel 4 --kv-unified`, `--ctx-checkpoints 8`, `--cache-ram 4096`, `--backend-sampling`. Speculative decoding, sampling defaults, and the `chat_template.pi.jinja` effort mapping are in the 2026-12-04 through 2026-12-07 entries in `docs/RESULTS.md`.
-
-## Optional Muse Glimmer 1.5 30B profile (not active)
-
-Optional inference profile `/srv/llm/sayso/scripts/llm-host/profiles/muse-glimmer-1.5-30b.yml`. Prod remains `qwen4-35b-a3b-ora.yml`. Model dir `/srv/llm/nvme/models/muse-glimmer-1.5`: Meta `meta-models/Muse-Glimmer-1.5-30B-GGUF` file `Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` (14.6 GiB) plus `dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`, a DFlash-2 drafter (1.75 GiB); no mmproj (`--no-mmproj`). Layout `--ctx-size 262144 --parallel 4 --kv-unified`, f16 KV, 21.0 GiB VRAM, tools 6/6. Speculative decoding: `--model-draft <drafter> --spec-type draft-dflash --spec-draft-n-max 3`. Sampling temp 1.0, top_p 0.95, top_k 64, `--reasoning-effort high`. Chat template `chat_template.pi.jinja` is Meta's template with Pi efforts minimal/none/off mapped to low (the stock template raises on anything but low/medium/high/xhigh). Measured results in `docs/RESULTS.md`.
-
-Switch to it:
+Host profile `/srv/llm/sayso/scripts/llm-host/profiles/muse-glimmer-1.5-30b.yml`, activated by the symlink `/srv/llm/run/llama-compose.active`, then `gpu serve`:
 
 ```bash
 gpu stop
@@ -40,7 +21,19 @@ ln -sfn /srv/llm/sayso/scripts/llm-host/profiles/muse-glimmer-1.5-30b.yml /srv/l
 gpu serve
 ```
 
-Back to prod: the same commands with `/srv/llm/sayso/scripts/llm-host/profiles/qwen4-35b-a3b-ora.yml`.
+Key layout flags: `--no-mmproj`, `--batch-size 512`, `--ctx-size 262144 --parallel 4 --kv-unified`, `--ctx-checkpoints 8`, `--cache-ram 4096`. Speculative decoding: `--model-draft <drafter> --spec-type draft-dflash --spec-draft-n-max 7`. Environment: `LLAMA_SPEC_VERIFY_COLS=16`, `GGML_VK_Q4K_GROUP256=1` (see the 0027 warning in the Layout table). Profile backups next to the profile: `.bak-20261224-pre-g256` (without 0027), `-pre-ckpt` (without 0027/0028), `-pre-load` (0025 only), `-b13638`, `-b13024`.
+
+## Previous prod: Qwen4-35B-A3B Ora
+
+Prod until the Glimmer switch. Image `sayso/llama.cpp:b13024-d2t-fuse-vulkan` (upstream llama.cpp b13024 plus `patches/0021-qwen4exp-mtp-d2t.patch` and `patches/0022-vulkan-hc-post-sigmoid-scale-fusion.patch`); patches 0021/0022 are used by the Qwen4 profile, not by prod. Weights: model dir UD-IQ4_XS-d2t-mtp1207, a draft-vocab-trimmed copy of Qwen4-35B-A3B unsloth UD-IQ4_XS with the official Qwen4 MTP weights grafted in.
+
+Switch back to it:
+
+```bash
+gpu stop
+ln -sfn /srv/llm/sayso/scripts/llm-host/profiles/qwen4-35b-a3b-ora.yml /srv/llm/run/llama-compose.active
+gpu serve
+```
 
 ## Layout
 
@@ -54,8 +47,12 @@ Back to prod: the same commands with `/srv/llm/sayso/scripts/llm-host/profiles/q
 | `patches/0014-nib-park-conversation.patch` | Nib: single parked conversation in VRAM on slot-0 eviction. Full diff against Nib 67290a3; cumulative, contains 0013. |
 | `patches/0015-nib-multi-park.patch` | Nib: up to `NIB_PARK_MAX` parked conversations in a shared VRAM pool (superseded by 0016). Full diff against Nib 67290a3; cumulative, contains 0014. |
 | `patches/0016-nib-faster-rounds.patch` | Nib: faster speculative rounds plus the opt-in `NIB_STAGE_PROF=1` stage timer (needs `--no-graph`); cumulative, contains 0015; prod. |
-| `patches/0021-qwen4exp-mtp-d2t.patch` | Qwen4-exp MTP d2t (draft-to-target remap) for the embedded MTP layer, on upstream b13024. Used by the prod image; required by model dir UD-IQ4_XS-d2t. |
-| `patches/0022-vulkan-hc-post-sigmoid-scale-fusion.patch` | Vulkan 3-op SIGMOID->SCALE->DSV4_HC_POST fusion, a port of upstream CUDA commit a8fd0643e. Used by the prod image. |
+| `patches/0021-qwen4exp-mtp-d2t.patch` | Qwen4-exp MTP d2t (draft-to-target remap) for the embedded MTP layer, on upstream b13024. Used by the Qwen4 profile, not by prod; required by model dir UD-IQ4_XS-d2t. |
+| `patches/0022-vulkan-hc-post-sigmoid-scale-fusion.patch` | Vulkan 3-op SIGMOID->SCALE->DSV4_HC_POST fusion, a port of upstream CUDA commit a8fd0643e. Used by the Qwen4 profile, not by prod. |
+| `patches/0025-vulkan-q4k-cm1-few-columns.patch` | VK_KHR_cooperative_matrix int8 kernel for Q4_K x 9 to 16 columns, adapted from the MIT-licensed kernel of github.com/kazuho/citri-museglimmer15-rx7900xtx. Works for any Q4_K; off switch `GGML_VK_DISABLE_FEW_COL_MM`. Prod (b13681). Replaces the rejected 0023 approach. |
+| `patches/0026-server-draft-length-by-load.patch` | `LLAMA_SPEC_VERIFY_COLS` caps the draft per slot to `max(1, cols / generating slots - 1)`; DFlash-2 computes one shared block length per step. Prod (b13681). |
+| `patches/0027-vulkan-q4k-group256.patch` | Opt-in `GGML_VK_Q4K_GROUP256=1`: one weight fold and one activation scale per 256 values instead of per 32 for more than 16 columns. Prod (b13681). WARNING: only valid when every Q4_K block of the loaded models has one scale and one min per 256 weights; verified offline for the Glimmer target and drafter files, nothing checks it at runtime, and other models would give wrong output silently, so never set it in another profile. |
+| `patches/0028-server-keep-oldest-checkpoint.patch` | When the checkpoint list is full, drop the second-oldest checkpoint instead of the oldest, so the checkpoint after the fixed system prompt and tools survives. Prod (b13681). |
 | `tools/dump_h.cpp` | Dumps the target model's pre-norm hidden states per token (`h_nextn`). Groundwork for an MTP-head fine-tune; not used in serving. |
 | `compose/llama-compose.yml` | Production llama-server config (flags, image, sampling defaults). |
 | `bench/` | Bench and profiling scripts (see below). |

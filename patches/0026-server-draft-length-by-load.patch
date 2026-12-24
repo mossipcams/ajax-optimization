@@ -1,0 +1,78 @@
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index c91ab11..b099a42 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -1731,6 +1731,14 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+         std::vector<int32_t> i_block_beg(n_seq, -1);
+         std::vector<int32_t> n_block    (n_seq,  0);
+ 
++        int32_t n_draft = 0;
++        for (auto & dp : dparams) {
++            if (dp.drafting) {
++                n_draft = std::max(n_draft, dp.n_max > 0 ? std::min(params.n_max, dp.n_max) : params.n_max);
++            }
++        }
++        n_draft = std::max(n_draft, std::min(params.n_max, 3));
++
+         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+             auto & dp = dparams[seq_id];
+             if (!dp.drafting) {
+@@ -1741,7 +1749,6 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+ 
+             const int32_t n = (int32_t) dp.pos0;
+ 
+-            const int32_t n_draft = params.n_max;
+             const int32_t n_block_tokens = n_draft + 1;
+             i_block_beg[seq_id] = batch.size();
+             n_block    [seq_id] = n_block_tokens;
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index f554d7f..510d0f4 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -1208,6 +1208,7 @@ private:
+     int trace = 0;        // env: LLAMA_TRACE
+     int slots_debug = 0;  // env: LLAMA_SERVER_SLOTS_DEBUG
+     int slots_n_diff = 0; // env: LLAMA_SERVER_SLOTS_N_DIFF
++    int spec_verify_cols = 0; // env: LLAMA_SPEC_VERIFY_COLS
+ 
+     int n_empty_consecutive = 0;
+ 
+@@ -1757,6 +1758,10 @@ private:
+                 SRV_WRN("LLAMA_SERVER_SLOTS_N_DIFF = %d\n", slots_n_diff);
+             }
+         }
++        {
++            const char * LLAMA_SPEC_VERIFY_COLS = getenv("LLAMA_SPEC_VERIFY_COLS");
++            spec_verify_cols = LLAMA_SPEC_VERIFY_COLS ? atoi(LLAMA_SPEC_VERIFY_COLS) : 0;
++        }
+ 
+         // the update_slots() logic will always submit a maximum of n_batch or n_parallel tokens
+         // note that n_batch can be > n_ctx (e.g. for non-causal attention models such as BERT where the KV cache is not used)
+@@ -4148,6 +4153,13 @@ private:
+         std::vector<server_slot *> generating;
+         std::vector<server_slot *> drafting;
+ 
++        int n_generating = 0;
++        for (auto & slot : slots) {
++            if (slot.state == SLOT_STATE_GENERATING && slot.task->type != SERVER_TASK_TYPE_TTS && slot.task->type != SERVER_TASK_TYPE_REALTIME) {
++                n_generating++;
++            }
++        }
++
+         // determine which slots are generating and drafting
+         iterate(slots, [&](server_slot & slot) {
+             if (slot.state != SLOT_STATE_GENERATING || slot.task->type == SERVER_TASK_TYPE_TTS || slot.task->type == SERVER_TASK_TYPE_REALTIME) {
+@@ -4173,7 +4185,12 @@ private:
+                 const bool use_ckpt_tgt = ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
+                 const bool use_ckpt_dft = ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
+ 
+-                const int n_draft_max = slot.get_n_draft_max();
++                int n_draft_max = slot.get_n_draft_max();
++
++                if (n_draft_max > 0 && spec_verify_cols > 0 && n_generating > 0 && slot.spec_draft.empty()) {
++                    const int cap = std::max(1, spec_verify_cols / n_generating - 1);
++                    n_draft_max = std::min(n_draft_max, cap);
++                }
+ 
+                 if (n_draft_max > 0) {
+                     GGML_ASSERT(slot.can_speculate());

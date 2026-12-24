@@ -1,0 +1,433 @@
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+index 7a4dfb2..117668d 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
++++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
+@@ -350,10 +350,11 @@ struct vk_matmul_pipeline_key {
+     bool f16acc;
+     bool stream_k = false;
+     ggml_type type_d = GGML_TYPE_F32;
++    bool group256 = false; // one weight scale and one activation scale per 256 values
+ 
+     bool operator<(const vk_matmul_pipeline_key & o) const {
+-        return std::tie(type_a, type_b, mul_mat_id, f16acc, stream_k, type_d)
+-             < std::tie(o.type_a, o.type_b, o.mul_mat_id, o.f16acc, o.stream_k, o.type_d);
++        return std::tie(type_a, type_b, mul_mat_id, f16acc, stream_k, type_d, group256)
++             < std::tie(o.type_a, o.type_b, o.mul_mat_id, o.f16acc, o.stream_k, o.type_d, o.group256);
+     }
+ };
+ 
+@@ -972,6 +973,12 @@ struct vk_device_struct {
+     std::map<vk_matmul_pipeline_key, std::vector<vk_matmul_pipeline_pair>> pipeline_matmul;
+     // Q4_K x Q8_1 with 9 to 16 columns on RDNA3, null when unsupported or disabled
+     vk_pipeline pipeline_matmul_q4_k_q8_1_few;
++    // GGML_VK_Q4K_GROUP256: the operator's promise that every Q4_K tensor of the loaded models has one scale
++    // and one min per 256-weight super-block (its 8 sub-block scales are equal, and so are its 8 mins).
++    // Nothing checks this at runtime; other Q4_K tensors would give wrong results.
++    bool q4k_group256 {};
++    // Q8_1 with one scale per 256 values, null unless q4k_group256 is set and supported
++    vk_pipeline pipeline_quantize_q8_1_group256;
+     matmul_tile_selector_t matmul_tile_selector;
+     matmul_tile_selector_t matmul_id_tile_selector;
+ 
+diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+index f46e16b..4675e27 100644
+--- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -3572,6 +3572,14 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+                     matmul_q4_k_q8_1_few_cm1_len, matmul_q4_k_q8_1_few_cm1_data, "main", 4, sizeof(vk_mat_mat_push_constants),
+                     {16, 16, 1}, {}, 1, false, true, 32);
+             }
++
++            if (device->q4k_group256 && rdna3 && device->subgroup_arithmetic && device->subgroup_clustered && device->subgroup_require_full_support &&
++                device->subgroup_size_control && device->subgroup_min_size <= 64 && device->subgroup_max_size >= 64) {
++                cm1_create_mmq({GGML_TYPE_Q4_K, GGML_TYPE_Q8_1, false, false, false, GGML_TYPE_F32, true}, tc_mmq_cm1_int, "matmul_q4_k_q8_1_group256",
++                    MATMUL_SHADER_F32(matmul_q4_k_q8_1_group256_cm1), sizeof(vk_mat_mat_push_constants), 3);
++                ggml_vk_create_pipeline(device, device->pipeline_quantize_q8_1_group256, "quantize_q8_1_group256", quantize_q8_1_group256_len, quantize_q8_1_group256_data,
++                    "main", 2, sizeof(uint32_t), {4 * 256, 1, 1}, {}, 1, true, true, 64);
++            }
+         }
+         if (device->coopmat_acc_f16_support) {
+             cm1_create({GGML_TYPE_F8_E4M3, GGML_TYPE_F32, false, true}, tc_mmq, "matmul_f8_e4m3_f32_f16acc", MATMUL_SHADERS(matmul_f8_e4m3_f32_f16acc_cm1), sizeof(vk_mat_mat_push_constants), 3);
+@@ -5530,6 +5538,9 @@ vk_device ggml_vk_get_device(size_t idx) {
+         device->disable_graph_optimize = GGML_VK_DISABLE_GRAPH_OPTIMIZE != nullptr;
+         device->disable_narrow_mul_mat = getenv("GGML_VK_DISABLE_NARROW_MUL_MAT") != nullptr;
+ 
++        const char* GGML_VK_Q4K_GROUP256 = getenv("GGML_VK_Q4K_GROUP256");
++        device->q4k_group256 = GGML_VK_Q4K_GROUP256 != nullptr && atoi(GGML_VK_Q4K_GROUP256) != 0;
++
+         bool fp16_storage = false;
+         bool fp16_compute = false;
+         bool maintenance4_support = false;
+@@ -8551,6 +8562,18 @@ static bool ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
+         pipeline = ctx->device->pipeline_matmul_q4_k_q8_1_few;
+     }
+ 
++    const bool quantize_y_group256 = ctx->device->pipeline_quantize_q8_1_group256 != nullptr &&
++        src0->type == GGML_TYPE_Q4_K && src1->type == GGML_TYPE_F32 && ggml_is_contiguous(src1) &&
++        y_kernel_type == GGML_TYPE_Q8_1 && dst->type == GGML_TYPE_F32 && !qx_needs_dequant &&
++        ne10 % 256 == 0 && ne02 * ne03 == 1 && ne12 * ne13 == 1 &&
++        ctx->num_additional_fused_ops == 0 && weight_scale == nullptr && input_scale == nullptr;
++    if (quantize_y_group256 && ne11 > 16) {
++        const auto it = ctx->device->pipeline_matmul.find({GGML_TYPE_Q4_K, GGML_TYPE_Q8_1, false, false, false, GGML_TYPE_F32, true});
++        if (it != ctx->device->pipeline_matmul.end() && !it->second.empty()) {
++            pipeline = select_pipeline(it->second);
++        }
++    }
++
+     const bool narrow_n = narrow_fp8 || (mmp_map->back().narrow_n_max != 0 && ne11 <= mmp_map->back().narrow_n_max);
+     uint32_t narrow_max_split_k = 8;
+     if (narrow_fp8) {
+@@ -8606,7 +8629,8 @@ static bool ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
+ 
+     vk_pipeline to_fp16_vk_0 = nullptr;
+     vk_pipeline to_fp16_vk_1 = nullptr;
+-    vk_pipeline to_quant = quantize_y_fp8 ? to_fp8 : quantize_y ? ggml_vk_get_quantize_pipeline(ctx, GGML_TYPE_Q8_1, src1->type) : nullptr;
++    vk_pipeline to_quant = quantize_y_group256 ? ctx->device->pipeline_quantize_q8_1_group256 :
++        quantize_y_fp8 ? to_fp8 : quantize_y ? ggml_vk_get_quantize_pipeline(ctx, GGML_TYPE_Q8_1, src1->type) : nullptr;
+ 
+     if (x_non_contig && qx_needs_dequant) {
+         to_fp16_vk_0 = ggml_vk_get_cpy_pipeline(ctx, src0, nullptr, f16_type);
+@@ -8733,6 +8757,12 @@ static bool ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
+                                     {d_Y, 0, y_sz}, input_scale, fp8_rows, fp8_stride);
+                 ctx->prealloc_y_last_input_scale = input_scale;
+                 ctx->prealloc_y_last_ids = nullptr;
++            } else if (quantize_y_group256) {
++                // The shader iterates when the number of workgroups is clamped.
++                const std::array<uint32_t, 1> pc = { (uint32_t)y_ne };
++                const uint32_t elements = (uint32_t)std::min<uint64_t>(y_ne, uint64_t{limits.maxComputeWorkGroupCount[0]} * to_quant->wg_denoms[0]);
++                ggml_vk_dispatch_pipeline(ctx, subctx, to_quant, { ggml_vk_subbuffer(ctx, d_Qy, qy_buf_offset), ggml_vk_subbuffer(ctx, d_Y, 0) }, pc, { elements, 1, 1 });
++                ggml_vk_sync_buffers(ctx, subctx);
+             } else {
+                 ggml_vk_quantize_q8_1(ctx, subctx, ggml_vk_subbuffer(ctx, d_Qy, qy_buf_offset), ggml_vk_subbuffer(ctx, d_Y, 0), y_ne, src1->type);
+             }
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mmq_cm1.comp b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mmq_cm1.comp
+index a35b7af..0444c61 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mmq_cm1.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/mul_mmq_cm1.comp
+@@ -1,5 +1,10 @@
+ #version 450
+ 
++// Q4K_GROUP256 builds the Q4_K variant for weights with one scale and one min per 256-weight super-block and
++// activations with one scale per 256 values of a column (quantize_q8_1_row.comp): the products stay in int32
++// over a whole super-block and are folded to float once. That fold and the staging of the super-block's scales,
++// min and activation sum with its first half follow muse_matrix_int8.comp, MIT License, Copyright (c) 2026 Kazuho Oku.
++
+ #extension GL_EXT_control_flow_attributes : enable
+ #extension GL_EXT_shader_16bit_storage : require
+ #extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+@@ -37,6 +42,9 @@ layout (binding = 0) readonly buffer A_PACKED16 {A_TYPE_PACKED16 data_a_packed16
+ #if defined(A_TYPE_PACKED32)
+ layout (binding = 0) readonly buffer A_PACKED32 {A_TYPE_PACKED32 data_a_packed32[];};
+ #endif
++#if defined(Q4K_GROUP256)
++layout (binding = 0) readonly buffer A_PACKED128 {block_q4_K_packed128 data_a_packed128[];};
++#endif
+ layout (binding = 1) readonly buffer B {block_q8_1_x4_packed128 data_b[];};
+ layout (binding = 2) writeonly buffer D {D_TYPE data_d[];};
+ 
+@@ -112,6 +120,12 @@ const uint QPITCH = BK_STEP * (BK / 4) + 4;
+ 
+ #include "mul_weight_scale.glsl"
+ 
++#if defined(Q4K_GROUP256)
++shared uvec4 buf_a_qs[BM * QPITCH / 4];
++shared uvec4 buf_b_qs[BN * QPITCH / 4];
++shared vec2 buf_a_dm[BM];   // scale and negated min of the current super-block
++shared vec2 buf_b_ds[BN];   // activation scale and scaled activation sum of the current super-block
++#else
+ shared uint32_t buf_a_qs[BM * QPITCH];
+ #if defined(DATA_A_Q4_1) || defined(DATA_A_Q5_1) || defined(DATA_A_Q4_K) || defined(DATA_A_Q5_K)
+ shared vec2 buf_a_dm[BM * BK_STEP];   // .x = d, .y = m
+@@ -126,6 +140,7 @@ shared float buf_b_d[BN * BK_STEP];
+ #if defined(DATA_A_Q4_1) || defined(DATA_A_Q5_1) || defined(DATA_A_Q4_K) || defined(DATA_A_Q5_K)
+ shared float buf_b_s[BN * BK_STEP];
+ #endif
++#endif // Q4K_GROUP256
+ 
+ #if defined(DATA_A_IQ4_NL) || defined(DATA_A_IQ4_XS) || defined(DATA_A_MXFP4) || defined(DATA_A_NVFP4)
+ shared int8_t cm1_kvalues[16];
+@@ -136,7 +151,11 @@ shared int8_t cm1_kvalues[16];
+ #else
+ #define LOAD_VEC_A (4 * QUANT_R)
+ #endif
++#if defined(Q4K_GROUP256)
++#define LOAD_VEC_B 8
++#else
+ #define LOAD_VEC_B 16
++#endif
+ 
+ const uint CM_ELEMS = (TM * TN) / WARP;
+ #define ACC_BIAS_BITS 0x4B400000
+@@ -161,7 +180,100 @@ ACC_TYPE cm1_accumulate(ACC_TYPE prev, int acc_e, float scale_a, float nbias_a,
+ #include "mul_mm_id_funcs.glsl"
+ #endif
+ 
++#if defined(Q4K_GROUP256)
++
++#define GROUP_K 256
++
++// Four threads stage a row's 128 values of one loop step. Each moves 16 bytes of A, which hold 16 values
++// of two neighbouring 32-value blocks, and 32 bytes of B.
++struct group_a_prefetch {
++    uvec4 qs;
++    vec2 dm;
++};
++
++struct group_b_prefetch {
++    uvec4 qs[2];
++    vec2 ds;
++};
++
++// half_k selects the values 0..127 or 128..255 of the super-block. Its scales, min and activation sum
++// come with the first half, in every thread, so that no branch makes the compiler wait for the loads.
++group_a_prefetch group_a_load(uint ib, uint half_k, uint part) {
++    group_a_prefetch blk;
++    blk.qs = data_a_packed128[ib].q4k[1 + 4 * half_k + part];
++    blk.dm = vec2(0.0);
++    if (half_k == 0) {
++        const uvec4 head = data_a_packed128[ib].q4k[0];
++        blk.dm = vec2(unpackFloat2x16(head.x)) * vec2(head.y & 0x3Fu, -int(head.z & 0x3Fu));
++    }
++    return blk;
++}
++
++group_b_prefetch group_b_load(uint ib, uint half_k, uint part) {
++    group_b_prefetch blk;
++    [[unroll]] for (uint i = 0; i < 2; i++) {
++        blk.qs[i] = uvec4(data_b[ib + half_k].qs[2 * part + i]);
++    }
++    blk.ds = vec2(0.0);
++    if (half_k == 0) {
++        blk.ds.x = float(data_b[ib].ds[0].x);
++        [[unroll]] for (uint i = 0; i < 8; i++) {
++            blk.ds.y += float(data_b[ib + i / 4].ds[i % 4].y);
++        }
++    }
++    return blk;
++}
++
++void group_a_store(group_a_prefetch blk, uint row, uint half_k, uint part) {
++    const uint at = row * (QPITCH / 4) + (part & 2u) * 2 + (part & 1u);
++    buf_a_qs[at    ] = blk.qs & 0x0F0F0F0Fu;
++    buf_a_qs[at + 2] = (blk.qs >> 4) & 0x0F0F0F0Fu;
++    if (half_k == 0 && part == 0) {
++        buf_a_dm[row] = blk.dm;
++    }
++}
++
++void group_b_store(group_b_prefetch blk, uint col, uint half_k, uint part) {
++    [[unroll]] for (uint i = 0; i < 2; i++) {
++        buf_b_qs[col * (QPITCH / 4) + 2 * part + i] = blk.qs[i];
++    }
++    if (half_k == 0 && part == 0) {
++        buf_b_ds[col] = blk.ds;
++    }
++}
++
++// The bounds checks fold away unless a tile has more threads than the loads of one side need.
++#define GROUP_PREFETCH(half_k)                                                                      \
++    [[unroll]] for (uint li = 0; li < A_LOADS; li++) {                                              \
++        const uint row = loadc_a + li * loadstride_a;                                               \
++        if (loadstride_a <= BM || row < BM) {                                                       \
++            pre_a[li] = group_a_load(pos_a + row * (p.stride_a / GROUP_K), half_k, loadr_a);        \
++        }                                                                                           \
++    }                                                                                               \
++    [[unroll]] for (uint li = 0; li < B_LOADS; li++) {                                              \
++        const uint col = loadc_b + li * loadstride_b;                                               \
++        if (loadstride_b <= BN || col < BN) {                                                       \
++            pre_b[li] = group_b_load(pos_b + col * (p.stride_b / 128), half_k, loadr_b);            \
++        }                                                                                           \
++    }
++
++#define GROUP_STORE(half_k)                                                                         \
++    [[unroll]] for (uint li = 0; li < A_LOADS; li++) {                                              \
++        const uint row = loadc_a + li * loadstride_a;                                               \
++        if (loadstride_a <= BM || row < BM) {                                                       \
++            group_a_store(pre_a[li], row, half_k, loadr_a);                                         \
++        }                                                                                           \
++    }                                                                                               \
++    [[unroll]] for (uint li = 0; li < B_LOADS; li++) {                                              \
++        const uint col = loadc_b + li * loadstride_b;                                               \
++        if (loadstride_b <= BN || col < BN) {                                                       \
++            group_b_store(pre_b[li], col, half_k, loadr_b);                                         \
++        }                                                                                           \
++    }
++
++#else
+ #include "mul_mmq_cm1_funcs.glsl"
++#endif // Q4K_GROUP256
+ 
+ void main() {
+ #ifdef MUL_MAT_ID
+@@ -277,6 +389,83 @@ void main() {
+     const uint A_LOADS = (BM + loadstride_a - 1) / loadstride_a;
+     const uint B_LOADS = (BN + loadstride_b - 1) / loadstride_b;
+ 
++#if defined(Q4K_GROUP256)
++    // K splits start and end on super-blocks.
++    uint pos_a = pos_a_ib / (GROUP_K / BK);
++    uint pos_b = pos_b_ib / 4;
++
++    group_a_prefetch pre_a[A_LOADS];
++    group_b_prefetch pre_b[B_LOADS];
++    GROUP_PREFETCH(0)
++
++    const uint a_row0 = warp_r * WM;
++    const uint b_col0 = warp_c * WN;
++    const bool active_col_tile = ic * BN + b_col0 < p.N;
++
++    barrier();
++
++    for (uint block = start_k; block < end_k; block += GROUP_K) {
++        // At most 256 * 15 * 127 < 2^19 in magnitude, within the magic bias range.
++        coopmat<int32_t, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator> acc[cms_per_row * cms_per_col];
++        [[unroll]] for (uint i = 0; i < cms_per_row * cms_per_col; i++) {
++            acc[i] = coopmat<int32_t, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator>(
++                USE_MAGIC_BIAS ? ACC_BIAS_BITS : 0);
++        }
++
++        [[unroll]] for (uint half_k = 0; half_k < 2; half_k++) {
++            GROUP_STORE(half_k)
++
++            barrier();
++
++            // The last super-block fetches its first half again, which is not used.
++            if (half_k == 1) {
++                const bool more = block + GROUP_K < end_k;
++                pos_a += more ? 1 : 0;
++                pos_b += more ? 2 : 0;
++            }
++            GROUP_PREFETCH(1 - half_k)
++
++            if (active_col_tile) {
++                [[unroll]] for (uint k = 0; k < BK * BK_STEP / TK; k++) {
++                    coopmat<int8_t, gl_ScopeSubgroup, TM, TK, gl_MatrixUseA> cache_a[cms_per_row];
++                    coopmat<int8_t, gl_ScopeSubgroup, TK, TN, gl_MatrixUseB> cache_b[cms_per_col];
++                    [[unroll]] for (uint r = 0; r < cms_per_row; r++) {
++                        coopMatLoad(cache_a[r], buf_a_qs, ((a_row0 + r * TM) * QPITCH + k * (TK / 4)) / 4, QPITCH / 4, gl_CooperativeMatrixLayoutRowMajor);
++                    }
++                    [[unroll]] for (uint c = 0; c < cms_per_col; c++) {
++                        coopMatLoad(cache_b[c], buf_b_qs, ((b_col0 + c * TN) * QPITCH + k * (TK / 4)) / 4, QPITCH / 4, gl_CooperativeMatrixLayoutColumnMajor);
++                    }
++                    [[unroll]] for (uint r = 0; r < cms_per_row; r++) {
++                        [[unroll]] for (uint c = 0; c < cms_per_col; c++) {
++                            acc[r * cms_per_col + c] = coopMatMulAdd(cache_a[r], cache_b[c], acc[r * cms_per_col + c]);
++                        }
++                    }
++                }
++
++                if (half_k == 1) {
++                    vec2 ds_b[cms_per_col];
++                    [[unroll]] for (uint c = 0; c < cms_per_col; c++) {
++                        ds_b[c] = buf_b_ds[b_col0 + c * TN + elem_col0];
++                    }
++                    [[unroll]] for (uint r = 0; r < cms_per_row; r++) {
++                        [[unroll]] for (uint e = 0; e < CM_ELEMS; e++) {
++                            const vec2 dm = buf_a_dm[a_row0 + r * TM + cm_elem_row(e)];
++                            const float nbias_a = USE_MAGIC_BIAS ? -ACC_BIAS_F * dm.x : 0.0;
++                            [[unroll]] for (uint c = 0; c < cms_per_col; c++) {
++                                const uint tile_idx = r * cms_per_col + c;
++                                sums[tile_idx * CM_ELEMS + e] = cm1_accumulate(
++                                    sums[tile_idx * CM_ELEMS + e], int(acc[tile_idx][e]),
++                                    dm.x, nbias_a, ds_b[c].x, dm.y * ds_b[c].y);
++                            }
++                        }
++                    }
++                }
++            }
++
++            barrier();
++        }
++    }
++#else
+     block_a_prefetch pre_a[A_LOADS * BK_STEP];
+     block_b_prefetch pre_b[B_LOADS * BK_STEP];
+ 
+@@ -454,6 +643,8 @@ void main() {
+         barrier();
+     }
+ 
++#endif // Q4K_GROUP256
++
+ #undef PREFETCH_BLOCK
+ #undef STORE_BLOCK_TO_LDS
+ #undef B_IB_CALC
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/quantize_q8_1_row.comp b/ggml/src/ggml-vulkan/vulkan-shaders/quantize_q8_1_row.comp
+new file mode 100644
+index 0000000..1146121
+--- /dev/null
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/quantize_q8_1_row.comp
+@@ -0,0 +1,52 @@
++#version 450
++
++// Quantizes F32 to block_q8_1_x4 like quantize_q8_1.comp, but with one scale per 256 consecutive values instead
++// of one per 32: all 8 blocks of a group get the same scale. Each of the 4 subgroups handles one group.
++
++#extension GL_EXT_control_flow_attributes : require
++#extension GL_EXT_shader_16bit_storage : require
++
++#extension GL_KHR_shader_subgroup_basic : require
++#extension GL_KHR_shader_subgroup_arithmetic : require
++#extension GL_KHR_shader_subgroup_clustered : require
++
++layout (push_constant) uniform parameter
++{
++    uint ne; // a multiple of 256
++} p;
++
++#include "types.glsl"
++
++// The pipeline requires full subgroups of 64, so a subgroup holds the 64 vec4s of a group.
++layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
++
++layout (binding = 0) readonly buffer A {vec4 data_a[];};
++layout (binding = 1) writeonly buffer D {block_q8_1_x4 data_b[];};
++
++void quantize(const uint group) {
++    const uint tid = gl_SubgroupInvocationID;
++
++    const vec4 vals = data_a[group * 64 + tid];
++    const vec4 abs_vals = abs(vals);
++    const float amax = subgroupMax(max(max(abs_vals.x, abs_vals.y), max(abs_vals.z, abs_vals.w)));
++
++    const float d = amax / 127.0;
++    const float d_inv = d != 0.0 ? 1.0 / d : 0.0;
++    const vec4 q = round(vals * d_inv);
++
++    const uint ibx4 = group * 2 + tid / 32;
++    data_b[ibx4].qs[tid % 32] = pack32(i8vec4(q));
++
++    // Eight consecutive invocations hold the eight vec4s of a block.
++    const float sum = subgroupClusteredAdd(q.x + q.y + q.z + q.w, 8);
++    if (tid % 8 == 0) {
++        data_b[ibx4].ds[(tid % 32) / 8] = f16vec2(vec2(d, sum * d));
++    }
++}
++
++void main() {
++    // The number of workgroups may be clamped to the device limit, so each one iterates.
++    for (uint group = gl_WorkGroupID.x * 4 + gl_SubgroupID; group < p.ne / 256; group += gl_NumWorkGroups.x * 4) {
++        quantize(group);
++    }
++}
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+index 5c66d06..a14c8f8 100644
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/vulkan-shaders-gen.cpp
+@@ -327,6 +327,7 @@ void matmul_shaders(bool fp16, MatMulIdType matmul_id_type, bool coopmat, bool c
+             string_to_spv_dst(shader_name + "_" + tname + "_q8_1", "mul_mmq_cm1.comp", merge_maps(merge_maps(base_dict, float_type_dict), {{data_a_key, "1"}, {"D_TYPE", "float"}, {"D_TYPE_VEC4", "vec4"}}));
+             if (tname == "q4_k" && matmul_id_type == MatMulIdType::NONE) {
+                 string_to_spv(shader_name + "_q4_k_q8_1_few", "mul_mmq_cm1_few.comp", merge_maps(base_dict, {{data_a_key, "1"}, {"D_TYPE", "float"}}), fp16, coopmat, coopmat2, f16acc);
++                string_to_spv(shader_name + "_q4_k_q8_1_group256", "mul_mmq_cm1.comp", merge_maps(merge_maps(base_dict, float_type_dict), {{data_a_key, "1"}, {"D_TYPE", "float"}, {"D_TYPE_VEC4", "vec4"}, {"Q4K_GROUP256", "1"}}), fp16, coopmat, coopmat2, f16acc);
+             }
+         }
+ 
+@@ -781,6 +782,8 @@ void process_shaders() {
+     string_to_spv("quantize_q8_1", "quantize_q8_1.comp", {});
+     string_to_spv("quantize_q8_1_subgroup", "quantize_q8_1.comp", {{"USE_SUBGROUPS", "1"}});
+ 
++    string_to_spv("quantize_q8_1_group256", "quantize_q8_1_row.comp", {});
++
+     string_to_spv("quantize_q8_1_x4", "quantize_q8_1.comp", {{"QBLOCK_X4", "1"}});
+     string_to_spv("quantize_q8_1_x4_subgroup", "quantize_q8_1.comp", {{"QBLOCK_X4", "1"}, {"USE_SUBGROUPS", "1"}});
+     string_to_spv("quantize_q8_1_bf16_x4", "quantize_q8_1.comp", {{"QBLOCK_X4", "1"}, {"DATA_A_BF16", "1"}});

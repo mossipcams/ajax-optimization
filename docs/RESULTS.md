@@ -1,6 +1,6 @@
 # Results
 
-All numbers: RX 7900 XTX. Prod (since 2026-12-04) is Qwen4-35B-A3B unsloth UD-IQ4_XS-d2t-mtp1207 (official Qwen4 MTP update) on llama.cpp Vulkan, 4 slots sharing 262144 unified KV (q4_0, since 2026-12-10), n-gram/Engram table in host RAM. The prod right before the switch was Qwen3.8-27B-pi on llama.cpp Vulkan (2 slots, unified 163840 context, q8_0 KV); prod 2026-12-02 to about 2026-12-03 was Inkling-2-Mini pi-adapted on the Nib engine (v0.4.1 + patches 0011-0016), DFlash 2 drafter, 1 slot x 163840, q8_0 KV, sparse global attention 224 pages, ubatch 1024, before Qwen3.8-27B-pi returned.
+All numbers: RX 7900 XTX. Prod (since 2026-12-24 8:07 AM CT) is Muse Glimmer 1.5 30B on llama.cpp Vulkan, image `sayso/llama.cpp:b13681-glimmer4-vulkan` (upstream b13681 plus patches 0025-0028), 4 slots sharing 262144 unified KV (f16, about 20.1 GiB VRAM), `--batch-size 512`, `--spec-type draft-dflash`, `--spec-draft-n-max 7`, `--ctx-checkpoints 8`, `--cache-ram 4096`, no mmproj, `LLAMA_SPEC_VERIFY_COLS=16`, `GGML_VK_Q4K_GROUP256=1`. The prod right before the switch was Qwen4-35B-A3B Ora (unsloth UD-IQ4_XS-d2t-mtp1207, official Qwen4 MTP update) on llama.cpp Vulkan, 4 slots sharing 262144 unified KV (q4_0, since 2026-12-10), n-gram/Engram table in host RAM. Before Qwen4, prod was Qwen3.8-27B-pi on llama.cpp Vulkan (2 slots, unified 163840 context, q8_0 KV); prod 2026-12-02 to about 2026-12-03 was Inkling-2-Mini pi-adapted on the Nib engine (v0.4.1 + patches 0011-0016), DFlash 2 drafter, 1 slot x 163840, q8_0 KV, sparse global attention 224 pages, ubatch 1024, before Qwen3.8-27B-pi returned.
 Entries dated 2026-11-12 and earlier are the llama.cpp stack: prod was Swift-1.5 Qwen3.8-27B Q4_K_M, MTP n=3 + ngram-mod, 1 slot x 163840, q8_0 KV.
 Rows from 2026-10-20 to 2026-11-11 used 2 slots x 81920. Rows dated 2026-09-30 and earlier were measured on the older UD-Q4_K_M, 4-slot, 128k unified layout.
 "SOLO" = one stream at ~30k depth, "PAIR" = two concurrent streams at ~30k each (combined tok/s).
@@ -138,6 +138,33 @@ llm VM, RX 7900 XTX. v19 350M final checkpoint, batch 4 x 1024 random tokens, bf
 - The llm VM trainer venv now runs the 10.2 stack (smoke passed). Rollback is the 7.2 backup above.
 
 ## Deployed
+
+### Muse Glimmer 1.5 in prod: b13681 + patches 0025-0028 (2026-12-24)
+
+Live since 2026-12-24 8:07 AM CT. Prod moved to Muse Glimmer 1.5 30B from Qwen4-35B-A3B Ora around 2026-12-22/23. Profile `/srv/llm/sayso/scripts/llm-host/profiles/muse-glimmer-1.5-30b.yml`, active through the symlink `/srv/llm/run/llama-compose.active`. Image `sayso/llama.cpp:b13681-glimmer4-vulkan` = upstream llama.cpp b13681 + patches 0025, 0026, 0027, 0028 (apply in that numeric order). Layout: 4 slots sharing a unified 262144-token context, f16 KV, all layers on GPU, about 20.1 GiB VRAM used, `--batch-size 512`, `--spec-type draft-dflash`, `--spec-draft-n-max 7`, `--ctx-checkpoints 8`, `--cache-ram 4096`, no mmproj. Environment: `LLAMA_SPEC_VERIFY_COLS=16`, `GGML_VK_Q4K_GROUP256=1`. Model files, sampling and template are the same as in the 2026-12-19/20 entry under Optional profiles.
+
+Why the llama.cpp bump: b13024 parsed the Glimmer 1.5 template with a lazy grammar, so 13 of 60 replayed edit requests came back with broken tool calls; b13638 and later 0 of 60 (upstream #35283). Repo eval on b13024: 9/10 tasks.
+
+`--batch-size 512` instead of 2048 (2 agents writing while 1 reads about 23k tokens): writers 2.8 -> 5.8-6.1 updates/s, longest pause 2.5 -> 0.7 s, reader 20.5 -> 22.3-22.9 s.
+
+0025: VK_KHR_cooperative_matrix int8 kernel for Q4_K x 9 to 16 columns, adapted from the MIT-licensed kernel of github.com/kazuho/citri-museglimmer15-rx7900xtx. 16-token pass 55 -> 25 ms. `test-backend-ops` 197/197. KLD 0.00038 (existing mat-vec path 0.00034). 4 agents 139 -> 237 tok/s total. Works for any Q4_K; off switch `GGML_VK_DISABLE_FEW_COL_MM`. Replaces the rejected 0023 approach.
+
+0026: `LLAMA_SPEC_VERIFY_COLS` caps the draft per slot to `max(1, cols / generating slots - 1)`, and DFlash-2 computes one shared block length per step (its graph asserts equal blocks). Same test window, aggregate tok/s for 1/2/3/4 agents:
+
+| | 1 | 2 | 3 | 4 |
+|---|---|---|---|---|
+| 0025 with n-max 3 | 107 | 158 | 215 | 251 |
+| 0026 with n-max 7 | 126 | 211 | 230 | 241 |
+
+The 4-agent step is 42.84 vs 43.35 ms (+1.2%).
+
+0027: opt-in `GGML_VK_Q4K_GROUP256=1`. Folds once per 256 values instead of per 32 for more than 16 columns, with one activation scale per 256 values. 64-token pass 93.5 -> 55.4 ms, 512 tokens 537 -> 370 ms, 2048 tokens 2179 -> 1515 ms, 16 tokens unchanged at 25 ms. Accuracy over 12 x 1024 tokens against the 512-token pass without it: KLD 0.00146, perplexity 1.7875 -> 1.7883, same top token 99.05%; the existing 8-token path differs from the same reference by KLD 0.00049, same top 99.51%. First version with one activation scale per token: same speed, KLD 0.0105, perplexity 1.803, rejected. WARNING: only valid when every Q4_K block of the loaded models has one scale and one min per 256 weights; verified offline for the Glimmer target and drafter files; nothing checks it at runtime and other models would give wrong output silently, so never set it in another profile.
+
+0028: when the checkpoint list is full the server drops the second-oldest checkpoint instead of the oldest, so the one after the fixed system prompt and tools survives. No extra memory. Same request with 0028 only: new session with the same system prompt 12.1 -> 1.4 s, shortened history 14.9 -> 4.2 s (9,516 tokens cached).
+
+Live with all four: uncached 10k prompt 8.8 s (1215 tok/s prompt speed; about 12 s before), new session 1.3-1.5 s, shortened history 3.1-3.3 s, 2 writers next to a reader of about 23k tokens: reader 16.6-16.8 s, writers 7.8-9.3 updates/s, longest pause 0.6 s (the earlier 22.3-22.9 s figure predates 0026). Checks: tools 6/6, 24 replayed edit requests with 0 parser errors, stress 60/60, wrong key 401. Not run: the 10-task repo eval on this final image; multi-agent decode speed was not re-measured after 0027/0028.
+
+Rollback: profile backups next to the profile: `.bak-20261224-pre-g256` (without 0027), `-pre-ckpt` (without 0027/0028), `-pre-load` (0025 only), `-b13638`, `-b13024`. Switching back to Qwen4-35B-A3B Ora: `gpu stop`, repoint the symlink to `qwen4-35b-a3b-ora.yml`, `gpu serve`.
 
 ### 4 slots x 64K with q4_0 KV (2026-12-10)
 
@@ -296,6 +323,7 @@ Traffic is ~70% single-stream, so the weighted gain is smaller than the PAIR fig
 ## Optional profiles
 
 ### Muse Glimmer 1.5 30B + DFlash-2 (2026-12-19/20, optional, not active)
+Superseded 2026-12-24 by the deployed b13681 entry at the top of '## Deployed'.
 
 Measured on the GPU host, image `sayso/llama.cpp:b13024-d2t-fuse-vulkan`. Profile `/srv/llm/sayso/scripts/llm-host/profiles/muse-glimmer-1.5-30b.yml`; prod remains `qwen4-35b-a3b-ora.yml`. Model files `/srv/llm/nvme/models/muse-glimmer-1.5`: Meta `meta-models/Muse-Glimmer-1.5-30B-GGUF` `Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` (14.6 GiB) plus `dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` DFlash-2 drafter (1.75 GiB); no mmproj (`--no-mmproj`). Layout `--ctx-size 262144 --parallel 4 --kv-unified`, f16 KV, 21.0 GiB VRAM, tools 6/6. Spec flags `--model-draft <drafter> --spec-type draft-dflash --spec-draft-n-max 3`. Sampling temp 1.0, top_p 0.95, top_k 64, `--reasoning-effort high`. `chat_template.pi.jinja` is Meta's template with Pi efforts minimal/none/off mapped to low (the stock template raises on anything but low/medium/high/xhigh).
 
@@ -354,6 +382,15 @@ Glimmer concurrency, aggregate tok/s 1/2/4 streams (review | edit): stock n-max 
 Qwen4 Ora prod profile, stock vs patched image, aggregate 1/2/4 streams, two alternating rounds: review stock 162-167/190-215/164-167, patched 165/211-218/163-169 (flat); edit stock 139-152/238-251/178-199, patched 101-105/211-212/175-178 (single-stream edit about -30%).
 
 Verdict: rejected for prod (edit regression; prod's n-gram drafts give wide verify batches and the gfx1151 regions lose on some Qwen4 shapes); for Glimmer it only adds 6-10% at 4 streams, so the Glimmer profile stays on the stock image with n-max 3. A retune of the region table on gfx1100 would be needed before reconsidering.
+Superseded 2026-12-24 by patch 0025 on b13681 (see the deployed entry at the top of '## Deployed').
+
+### Citri 0.3.3 (2026-12-24)
+
+Rejected. One resident sequence, so parallel subagents queue; 4 agents 21-24 tok/s aggregate with default settings against 112-140 for llama.cpp at that time.
+
+### Upstream llama.cpp PRs 35740/31156/35644/35300 on b13681 (2026-12-24)
+
+Rejected. About 4-5% per step at 1-2 agents, 0 at 4.
 
 ### Strata 0.2.29 Qwen4 Compact, 4 x 64K (2026-12-10)
 
