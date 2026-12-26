@@ -15,6 +15,37 @@ Since 2026-11, SOLO edit/review come from `hfbench.py` with Pi sampling (T1.0, t
 Verified with a mocked OpenAI-compatible server: the standard audit invocation still works against the mock and its request carries `temperature: 0` and bearer auth; with `--profile claude` the request omits sampling fields and sends `max_tokens: 4096`; Anthropic hostname detection accepts `api.anthropic.com`, `platform.claude.com`, and subdomains, and rejects lookalike hosts. Discover through the CLI classified a valid typed slot, an invalid slot, and a non-object candidate correctly (0 confirmed against the real generator; proposals, suspected, and clusters written); a non-JSON model response exited 1 and left existing case files byte-identical. Replay re-ran real generation from a stored case and exited 0 (resolved); with a validator patched in an external throwaway harness (no repo files edited) to report a defect, replay exited 1 (persistent); tampered case ids reported `error` and exit 1, malformed artifacts exit 2 without writing outputs, and aliased or input-overwriting output paths exit 2. Live verification (parent, no provider retry): the exact flag-free audit invocation against `https://api.anthropic.com/v1` with `claude-sonnet-5-5` evaluated 1 sample synthetic text row (1/1, no errors). Live `claude-opus-5-5` discovery returned empty content with provider `finish_reason=content_filter` for the default source bundle, and a separate lighting-only `--rules` attempt also returned no usable JSON; both exited 1 and wrote no case files. Live discovery has not passed yet; the CLI now surfaces the provider `finish_reason` in the discovery error instead of a generic parse failure. Focused suites rerun and passing against the extended script: `training/tests/test_blind_label_check.py` + `training/tests/test_generator_label_audit.py`, 19 tests, 19 passed. No confirmed defect in the real generator or corpus has been found by this tooling yet; any future confirmed case must be reviewed before any generator change.
 Live audit failure found and fixed (2026-12-12): the first real `claude-sonnet-5-5` audit run of the v22 corpus (PR #90, commit 66ef7ba) returned HTTP 400 on all 147 requests with `tools.4.function.parameters: input_schema does not support oneOf, allOf, or anyOf at the top level`. Root cause: the sampled v22 rows carry 971 tool-schema occurrences whose `parameters` schema uses a top-level `anyOf` (all on `HassStartTimer`/`HassDecreaseTimer`, each combining `type`/`properties`/`required` with variant branches), and Anthropic's OpenAI-compatible layer rejects any top-level composition keyword in a tool `input_schema`. A parent-side pilot with a real Sonnet request confirmed the fix encoding: keep `type`, `properties`, `required`, and every other original root constraint in place, move only the top-level composition keywords (plus an original top-level `$ref` when present, alongside the composition) into a `$defs` entry named `anthropic_root` (renamed on collision), and apply it through a root-level `$ref`; a root reduced to only `$ref`/`$defs` drops `type` and the live API rejects it with `tools.4.function.parameters.type: Field required`. The pilot request with this exact shape succeeded and evaluated sample row #76 as `tool_calls` against `tool_calls` gold. The script now applies that composition-only relocation inside the Anthropic request envelope only (shallow copies; stored row tools are never mutated; tool names, inputs, and all validation constraints preserved; non-Anthropic requests unchanged). Verified with an ephemeral mock/JSONSchema regression check (no repo test edits): red case shows the original top-level `anyOf` schemas trip the rejection rule, converted schemas have no top-level composition, the actual serialized Anthropic request body keeps `type`/`properties` at the outer root (not just JSONSchema equivalence), `Draft202012Validator` accepts/rejects identical instances for original vs converted schemas across valid, invalid, `$ref`-with-`$defs`, and `$defs`-collision cases, and the mocked request shows conversion only on the Anthropic envelope; the existing focused suites (19 tests) and `git diff --check` pass. No live API rerun was done for the correction; the parent verifies the live first row and runs the bulk audit asynchronously. Live Opus discovery still returned provider `finish_reason=content_filter` with no case files written, so the discovery path remains unverified live; the 500-row Sonnet audit rerun is pending on this fix.
 
+### v26: lock+light pairs and whole-area lights, 2026-12-23
+
+Model: LFM2.5-350M, 350m profile (2 epochs, 4230 steps), run 20261223T051332Z-d8a00687 from commit 2439e82. Dataset 20261223T034215Z-0f976870, generated with `full_sft_v18_compact_v26.yaml`. Scored by the `./sayso` release eval on CPU (SaySo 753075c, `compact_area` prompt, 505-case promotion suite), as the shipped Q4_K_M. The champion is v20 350M Q4_K_M, scored with its own prompt format.
+
+| Release build (Q4_K_M) | Promotion (505) | Context (16) | Regression (201) |
+|---|---|---|---|
+| v20 champion | 441 | 15 | 143 |
+| v25 checkpoint-2400 | 491 | 14 | 155 |
+| v26 final | 501 | 14 | 154 |
+
+| Unquantized checkpoint | Promotion (505) | Promotion safety flags | Held-out |
+|---|---|---|---|
+| v25 checkpoint-2400 | 491 | 1 | 0.943 |
+| v25 final | 494 | 3 | 0.957 |
+| v26 checkpoint-2400 | 495 | 0 | 0.967 |
+| v26 final (selected) | 499 | 0 | 0.970 |
+
+Paired on the same cases, Q4_K_M: v26 vs champion promotion +61/-1, context +0/-1, regression +13/-2. v26 vs v25 promotion +14/-4 (multi_action +6, ordinary +4, aliases +2, status +1, timers +1), context +1/-1, regression +4/-5. v26 has no safety flags on promotion.
+
+**Verdict: `not_promotable`; not deployed.** The release gate failed on three counts, each by one case:
+
+- context: `context_lookalikes_01`, which the champion passes, fails ("There is no tv in the hallway" instead of turning on the TV).
+- regression `action_on_ambiguity` on non-sensitive cases: 6 vs champion 5.
+- regression `wrong_domain` on non-sensitive cases: 3 vs champion 2.
+
+Corpus change from v25 (40,000 rows each): lock+light two-call rows 17 -> 328 (`lock_light_pair_rate` 0.6, multi_action share 0.015), "lights" commands that target a whole area 744 -> 1022 (`area_distribution_v3.json`). v25 dropped the lock half of lock+light commands or sent it as a light, and answered some "turn off the lights" commands by switching one named light.
+
+Remaining promotion failures: `realistic_eval_20261118_area_05` (one lamp instead of the area), `realistic_gen_1_ordinary_004` (extra `device_class`), `realistic_gen_2_aliases_007` (TV volume sent as `HassLightSet`), `realistic_gen_5_routines_vacuum_002` ("Downstairs Vacuum" read as a floor). `context_lookalikes_16` still acts on an unavailable TV.
+
+Not measured: v26 at Q8_0, v26 on the GPU harness, and v26 live in Home Assistant.
+
 ### v22: batch1 generator knobs, 2026-12-11
 Model: LFM2.5-350M, 350m profile (2 epochs, 4226 steps). Dataset 20261210T195218Z-2b469083, generated with full_sft_v18_compact_batch1.yaml (lamp_alias_lamps_only, generic_noun_extended, appliance_plug, HA-valid colours; generator commit a04163a). Scored Q4_K_M on GPU (homellm_native harness, llama.cpp b13024 Vulkan, temp 0).
 
