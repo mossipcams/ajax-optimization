@@ -642,6 +642,15 @@ def generate_row(
         lock_light_pair_rate=(
             0.0 if (real_home_row or variant is not None) else config.lock_light_pair_rate
         ),
+        shared_name_rate=(
+            0.0 if (real_home_row or variant is not None) else config.shared_name_rate
+        ),
+        type_only_rate=(
+            0.0 if (real_home_row or variant is not None) else config.type_only_rate
+        ),
+        type_only_ask_rate=(
+            0.0 if (real_home_row or variant is not None) else config.type_only_ask_rate
+        ),
         request_intent={"area": absence_area} if absence_area else (variant.get("request_intent") if variant else None),
     )
     if real_home_row:
@@ -691,6 +700,9 @@ def generate_row(
             return None, "family_mismatch"
         family = {"action": "ordinary", "status": "status", "no_action": "absence"}.get(kind, family)
         scenario["family"] = family
+    if scenario.get("type_only_ask"):
+        family = "clarify"
+        scenario["family"] = family
     spec = scenario_to_spec(scenario)
     if family == "absence" and not media_ambiguity and not real_home_row and rng.random() < UNEXPOSED_DOMAIN_RATE:
         unexposed = expected_unexposed_domain(spec["home"], rng)
@@ -731,10 +743,40 @@ def generate_row(
             return None, "family_mismatch"
         follow_up_clarify_candidates = candidates[:2]
     if expected.get("kind") == "no_action":
-        hint_spec = spec
-        if absence_area:
-            hint_spec = {**spec, "home": {**spec["home"], "sayso_entity_area": absence_area}}
-        spec["request_hint"] = unique_no_action_hint(hint_spec, rng)
+        ask_entity = None
+        if spec.get("type_only_ask"):
+            ask_candidates = [
+                entity for entity in spec["home"]["entities"]
+                if entity["name"] in (expected.get("candidates") or [])
+            ]
+            if ask_candidates:
+                ask_entity = rng.choice(ask_candidates)
+                spoken = next(iter(spec.get("spoken_targets", {}).values()), "")
+                word = spoken.removeprefix("the ").strip()
+                action_spec = {
+                    **spec,
+                    "expected": expected_action(ask_entity, spec["operation"], rng),
+                    "target_names": [ask_entity["name"]],
+                }
+                action_spec.pop("request_hint", None)
+                utterance = expand_utterance(action_spec)
+                lowered = utterance.casefold()
+                if (
+                    not word
+                    or word.casefold() not in lowered
+                    or any(
+                        entity["name"].casefold() in lowered
+                        or bool(entity.get("area")) and entity["area"].casefold() in lowered
+                        for entity in ask_candidates
+                    )
+                ):
+                    return None, "family_mismatch"
+                spec["request_hint"] = utterance
+        else:
+            hint_spec = spec
+            if absence_area:
+                hint_spec = {**spec, "home": {**spec["home"], "sayso_entity_area": absence_area}}
+            spec["request_hint"] = unique_no_action_hint(hint_spec, rng)
     elif robustness == "ambiguity":
         apply_generic_wording(spec)
     context_hard_negative = False
@@ -913,7 +955,9 @@ def generate_row(
         row["metadata"]["chatter_wrap"] = chatter_placement
     if family:
         row["metadata"]["family"] = family
-    if scenario.get("variant_tag") and scenario["target_entity"]["name"] in targets:
+    if scenario.get("type_only_ask"):
+        row["metadata"]["variant_tag"] = "type_only_ask"
+    elif scenario.get("variant_tag") and scenario["target_entity"]["name"] in targets:
         row["metadata"]["variant_tag"] = scenario["variant_tag"]
     gate_row = _labelled_gate_row(row)
     reason = validate_serialized_row(

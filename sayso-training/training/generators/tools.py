@@ -118,9 +118,19 @@ def script_tools(home: dict[str, Any]) -> list[dict[str, Any]]:
     return tools
 
 
+LOCK_COVER_DOMAIN = False
+
+
+def set_lock_cover_domain(enabled: bool) -> None:
+    global LOCK_COVER_DOMAIN
+    LOCK_COVER_DOMAIN = bool(enabled)
+
+
 def _domain_args(entity: dict[str, Any]) -> dict[str, Any]:
     domain = entity["domain"]
     if domain in {"light", "fan", "switch", "media_player", "climate", "vacuum", "scene", "script"}:
+        return {"domain": [domain]}
+    if LOCK_COVER_DOMAIN and domain in {"lock", "cover"}:
         return {"domain": [domain]}
     return {}
 
@@ -160,10 +170,11 @@ _POSITION_CHOICES: tuple[int, ...] = (10, 20, 25, 30, 40, 50, 60, 70, 75, 80, 90
 
 
 def build_set_position(entity: dict[str, Any], rng: random.Random) -> dict[str, Any]:
-    return {
-        "name": "HassSetPosition",
-        "arguments": {"name": entity["name"], "position": rng.choice(_POSITION_CHOICES)},
-    }
+    args: dict[str, Any] = {"name": entity["name"]}
+    if LOCK_COVER_DOMAIN and entity["domain"] == "cover":
+        args["domain"] = ["cover"]
+    args["position"] = rng.choice(_POSITION_CHOICES)
+    return {"name": "HassSetPosition", "arguments": args}
 
 
 def build_fan_speed(entity: dict[str, Any], rng: random.Random) -> dict[str, Any]:

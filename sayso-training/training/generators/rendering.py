@@ -19,7 +19,7 @@ def scenario_to_spec(scenario: dict[str, Any]) -> dict[str, Any]:
     from generators.gold import target_names_from_expected
 
     expected = scenario["expected"]
-    return {
+    spec = {
         "candidate_id": scenario.get("semantic_id", f"candidate_{scenario.get('scenario_index', 0):06d}"),
         "seed": scenario.get("seed", 0),
         "category": scenario.get("robustness", "ordinary"),
@@ -43,6 +43,10 @@ def scenario_to_spec(scenario: dict[str, Any]) -> dict[str, Any]:
         "removed_tools": scenario.get("removed_tools", []),
         "request_intent": scenario.get("request_intent"),
     }
+    if scenario.get("type_only_ask"):
+        spec["type_only_ask"] = True
+        spec["type_only_candidates"] = list(scenario.get("type_only_candidates") or [])
+    return spec
 
 
 DECOY_WITHHOLD_RATE = 0.3

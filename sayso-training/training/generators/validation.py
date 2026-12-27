@@ -1267,6 +1267,51 @@ def _type_in_area_referred(entries: tuple[dict[str, Any], ...], said: list[str],
     return False
 
 
+_SOLE_TYPE_WORDS = {
+    "light": ("light",),
+    "fan": ("fan",),
+    "switch": ("plug", "outlet", "switch"),
+    "cover": ("blind", "blinds", "curtain", "curtains", "drape", "drapes", "shade", "shades", "awning", "gate", "garage door"),
+    "lock": ("lock", "door"),
+    "media_player": ("tv", "television", "speaker", "receiver"),
+    "climate": ("thermostat", "ac", "air conditioning", "air conditioner", "heater", "heating", "furnace", "boiler", "heat pump", "radiator"),
+    "vacuum": ("vacuum", "robot vacuum"),
+    "lawn_mower": ("mower", "lawn mower"),
+}
+_SOLE_TYPE_PATTERNS = {
+    domain: re.compile(r"\b(?:" + "|".join(re.escape(word) for word in sorted(words, key=len, reverse=True)) + r")\b")
+    for domain, words in _SOLE_TYPE_WORDS.items()
+}
+_PLURAL_LIGHT = re.compile(r"\blights\b", re.IGNORECASE)
+
+
+def _sole_type_referred(
+    system: str, entities: tuple[dict[str, Any], ...], named: tuple[dict[str, Any], ...], said: list[str]
+) -> bool:
+    if len(named) != 1:
+        return False
+    entry = named[0]
+    pattern = _SOLE_TYPE_PATTERNS.get(entry["domain"])
+    if pattern is None:
+        return False
+    target_is_satellite = any(is_satellite_name(name) for name in entry["names"])
+    count = sum(
+        1
+        for candidate in entities
+        if candidate["domain"] == entry["domain"]
+        and (target_is_satellite or not any(is_satellite_name(name) for name in candidate["names"]))
+    )
+    if count != 1:
+        return False
+    if any(utterance_contains_target(text, area) for text in said for area in _visible_areas(system)):
+        return False
+    return any(
+        pattern.search(fold_stt_text(text)) is not None
+        for text in said
+        if _PLURAL_LIGHT.search(text) is None
+    )
+
+
 def _outside_area_name_referred(entries: tuple[dict[str, Any], ...], said: list[str], scope: set[str]) -> bool:
     for entry in entries:
         if not {area.casefold() for area in entry["areas"]} & scope:
@@ -1308,6 +1353,7 @@ def gate_call_referents(row: dict[str, Any]) -> str | None:
                     referred
                     or _type_in_area_referred(named, said, scope)
                     or _outside_area_name_referred(named, said, scope)
+                    or _sole_type_referred(system, entities, named, said)
                 ):
                     return "unreferenced_call_target"
             if isinstance(area, str):

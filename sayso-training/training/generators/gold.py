@@ -250,6 +250,12 @@ def gold_from_scenario(scenario: dict[str, Any], rng: random.Random) -> dict[str
             _name_timer(call, scenario, rng)
         return {"kind": "action", "calls": [call]}
 
+    if scenario.get("type_only_ask"):
+        candidates = scenario.get("type_only_candidates") or []
+        if len(candidates) >= 2:
+            return expected_no_action("clarify", candidates=list(candidates[:2]))
+        return expected_no_action("clarify")
+
     if scenario.get("robustness") == "ambiguity":
         return _ambiguous_gold(home, capability, operation, rng, scenario.get("request_intent"))
 

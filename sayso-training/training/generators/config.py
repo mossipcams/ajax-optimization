@@ -68,8 +68,13 @@ class GeneratorConfig:
     unique_reference_rate: float = 0.0
     alias_shared_head_rate: float = 0.0
     clean_area_elsewhere_rate: float = 0.0
+    lock_cover_domain: bool = False
     prefix_named_timer_rate: float = 0.0
     lock_light_pair_rate: float = 0.0
+    shared_name_rate: float = 0.0
+    type_only_rate: float = 0.0
+    type_only_ask_rate: float = 0.0
+    wide_lock_cover_names_rate: float = 0.0
     area_distribution_path: Path | None = None
     min_positive_per_operation: int = 1
     min_positive_per_tool: int = 1
@@ -114,6 +119,10 @@ class GeneratorConfig:
             "clean_area_elsewhere_rate",
             "prefix_named_timer_rate",
             "lock_light_pair_rate",
+            "shared_name_rate",
+            "type_only_rate",
+            "type_only_ask_rate",
+            "wide_lock_cover_names_rate",
             "stt_log_rate",
             "min_behavior_share",
         ):
@@ -125,6 +134,8 @@ class GeneratorConfig:
                 raise ValueError(f"unknown pair kind {name!r}, expected one of {PAIR_KINDS}")
             if not 0.0 <= rate <= 1.0:
                 raise ValueError(f"pair_rates[{name!r}] must be within [0, 1], got {rate}")
+        if self.shared_name_rate > 0.0 and not self.lock_cover_domain:
+            raise ValueError("shared_name_rate requires lock_cover_domain")
         if self.grounding_rate + self.discrimination_rate > 1.0:
             raise ValueError(
                 "grounding_rate + discrimination_rate must be <= 1, "
@@ -151,9 +162,15 @@ class GeneratorConfig:
         from generators.homes import set_floor_word_name_rate
 
         set_floor_word_name_rate(self.floor_word_name_rate)
+        from generators.homes import set_wide_lock_cover_names_rate
+
+        set_wide_lock_cover_names_rate(self.wide_lock_cover_names_rate)
         from generators.gold import set_clean_area_elsewhere_rate
 
         set_clean_area_elsewhere_rate(self.clean_area_elsewhere_rate)
+        from generators.tools import set_lock_cover_domain
+
+        set_lock_cover_domain(self.lock_cover_domain)
 
     def scaled_floor(self, floor: int) -> int:
         if floor > 0 and self.recipe_count and 0 < self.count < self.recipe_count:
@@ -262,8 +279,13 @@ class GeneratorConfig:
             unique_reference_rate=float(gen.get("unique_reference_rate", 0.0)),
             alias_shared_head_rate=float(gen.get("alias_shared_head_rate", 0.0)),
             clean_area_elsewhere_rate=float(gen.get("clean_area_elsewhere_rate", 0.0)),
+            lock_cover_domain=bool(gen.get("lock_cover_domain", False)),
             prefix_named_timer_rate=float(gen.get("prefix_named_timer_rate", 0.0)),
             lock_light_pair_rate=float(gen.get("lock_light_pair_rate", 0.0)),
+            shared_name_rate=float(gen.get("shared_name_rate", 0.0)),
+            type_only_rate=float(gen.get("type_only_rate", 0.0)),
+            type_only_ask_rate=float(gen.get("type_only_ask_rate", 0.0)),
+            wide_lock_cover_names_rate=float(gen.get("wide_lock_cover_names_rate", 0.0)),
             area_distribution_path=area_distribution_path,
             recipe_count=int(raw.get("count", 0)),
             min_positive_per_operation=int(coverage.get("min_positive_per_operation", 1)),
@@ -350,10 +372,20 @@ class GeneratorConfig:
             data["alias_shared_head_rate"] = self.alias_shared_head_rate
         if self.clean_area_elsewhere_rate:
             data["clean_area_elsewhere_rate"] = self.clean_area_elsewhere_rate
+        if self.lock_cover_domain:
+            data["lock_cover_domain"] = True
         if self.prefix_named_timer_rate:
             data["prefix_named_timer_rate"] = self.prefix_named_timer_rate
         if self.lock_light_pair_rate:
             data["lock_light_pair_rate"] = self.lock_light_pair_rate
+        if self.shared_name_rate:
+            data["shared_name_rate"] = self.shared_name_rate
+        if self.type_only_rate:
+            data["type_only_rate"] = self.type_only_rate
+        if self.type_only_ask_rate:
+            data["type_only_ask_rate"] = self.type_only_ask_rate
+        if self.wide_lock_cover_names_rate:
+            data["wide_lock_cover_names_rate"] = self.wide_lock_cover_names_rate
         if self.ordinary_ops:
             data["ordinary_ops"] = [f"{cap}.{op}" for cap, op in self.ordinary_ops]
         if self.prompt_format != "sayso":

@@ -14,6 +14,7 @@ from generators.capability_registry import (
     CapabilitySpec,
     SupportLevel,
     entities_supporting,
+    entity_supports,
     is_satellite,
     is_satellite_name,
     operation_spec,
@@ -26,8 +27,12 @@ from generators.tools import EXTENDED_LIGHT_COLOURS, namespaced_tool_name
 from generators.planning import GENERIC_CONTRAST_RATE
 from generators.utterances import _plural, generic_wording_is_unique, names_other_device
 from generators.homes import (
+    _BRANDS,
     _ENTITY_TEMPLATES,
+    _HOLDOUT_ROLES,
+    _OUTDOOR_AREAS,
     _random_entity_name,
+    _real_shape_rename,
     device_areas,
     entities_of_capability,
     generate_home,
@@ -40,6 +45,7 @@ from generators.homes import (
 
 
 SUFFIX_SPOKEN_RATE = 0.3
+TYPE_ONLY_FIRST_RATE = 0.3
 
 
 def home_areas(home: dict[str, Any]) -> tuple[list[str], dict[str, str]]:
@@ -646,6 +652,473 @@ def _short_lock_phrase(home: dict[str, Any], lock: dict[str, Any], operation: st
     return head if re.search(r"['’]s?$", head.split()[0]) else f"the {head}"
 
 
+_SHARED_NAME_CAPABILITIES = frozenset(
+    {"lights", "fans", "switches", "covers", "locks", "media_players", "climate"}
+)
+_SHARED_NAME_SKIP_OPS = frozenset(
+    {
+        ("climate", "set_temperature"),
+        ("media_players", "volume_up"),
+        ("media_players", "volume_down"),
+        ("media_players", "search_and_play"),
+    }
+)
+_SHARED_NAME_LABELS = (
+    "Office", "Front Porch", "Reading Corner", "Bay Window", "Fireplace", "Entry",
+    "Sunroom", "Mudroom", "Back Porch", "Garden Gate", "Side Entry",
+)
+_SHARED_NAME_PARTNERS = {
+    "lights": ("fans", "switches", "covers", "locks", "media_players", "climate"),
+    "fans": ("lights", "switches", "covers"),
+    "switches": ("lights", "fans"),
+    "covers": ("lights", "locks", "fans"),
+    "locks": ("lights", "covers"),
+    "media_players": ("lights", "switches", "climate"),
+    "climate": ("lights", "media_players", "fans"),
+}
+_COVER_DEVICE_CLASS_WORDS: dict[str, tuple[str, ...]] = {
+    "blind": ("blind", "blinds"),
+    "curtain": ("curtain", "curtains"),
+    "shade": ("shade", "shades"),
+    "garage": ("garage door",),
+    "gate": ("gate",),
+    "awning": ("awning",),
+}
+_COVER_NAME_HINTS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("blinds", ("blind", "blinds")),
+    ("blind", ("blind", "blinds")),
+    ("curtains", ("curtain", "curtains")),
+    ("curtain", ("curtain", "curtains")),
+    ("drapes", ("drape", "drapes")),
+    ("shades", ("shade", "shades")),
+    ("shade", ("shade", "shades")),
+    ("garage door", ("garage door",)),
+    (" gate", ("gate",)),
+    ("awning", ("awning",)),
+)
+_SHARED_NAME_LIVING_AREAS = frozenset(
+    {
+        "Living Room", "Family Room", "Den", "Lounge", "Media Room", "Home Theater",
+        "Games Room", "Bonus Room", "Sunroom", "Reading Nook", "Music Room",
+    },
+)
+_SHARED_NAME_ENTRANCE_AREAS = frozenset(
+    {
+        "Entryway", "Foyer", "Hallway", "Landing", "Mudroom", "Porch", "Staircase",
+        "Cloakroom",
+    },
+)
+
+
+def type_words(entity: dict[str, Any]) -> tuple[str, ...]:
+    capability = entity.get("capability")
+    name_cf = entity.get("name", "").casefold()
+    device_class = (entity.get("device_class") or "").casefold()
+    words: list[str] = []
+    if capability == "media_players":
+        dc = device_class or "tv"
+        if dc == "tv":
+            words = ["tv", "television"]
+        elif dc == "speaker":
+            words = ["speaker"]
+        elif dc == "receiver":
+            words = ["receiver"]
+        else:
+            words = [dc]
+    elif capability == "covers":
+        if device_class in _COVER_DEVICE_CLASS_WORDS:
+            words.extend(_COVER_DEVICE_CLASS_WORDS[device_class])
+        for hint, hinted in _COVER_NAME_HINTS:
+            if hint in name_cf:
+                words.extend(hinted)
+        if not words:
+            words = ["blind", "blinds"]
+    elif capability == "climate":
+        if re.search(r"\b(?:ac|a/c|air conditioner|air conditioning|mini split|split|ductless)\b", name_cf):
+            words = ["ac", "air conditioning", "air conditioner"]
+        else:
+            heating_words = [
+                word
+                for word in ("heater", "heating", "furnace", "boiler", "heat pump", "radiator")
+                if re.search(rf"\b{re.escape(word)}\b", name_cf)
+            ]
+            words = heating_words or ["thermostat"]
+    elif capability == "switches":
+        words = ["outlet", "plug", "switch"]
+    elif capability == "locks":
+        words = ["lock", "door"] if "gate" not in name_cf else ["lock"]
+    elif capability == "lights":
+        words = ["light", "lights"]
+    elif capability == "fans":
+        words = ["fan"]
+    elif capability == "vacuums":
+        words = ["vacuum", "robot vacuum"]
+    elif capability == "lawn_mowers":
+        words = ["mower", "lawn mower"]
+    holdout_cf = {phrase.casefold() for phrase in _HOLDOUT_ROLES.get(capability or "", ())}
+    seen: set[str] = set()
+    out: list[str] = []
+    for word in words:
+        lowered = word.casefold()
+        if lowered in holdout_cf:
+            continue
+        if lowered not in seen:
+            seen.add(lowered)
+            out.append(word)
+    return tuple(out)
+
+
+def _shared_name_label_fits(label: str, area: str) -> bool:
+    outdoor_entrance = area in _OUTDOOR_AREAS or area in _SHARED_NAME_ENTRANCE_AREAS
+    living = area in _SHARED_NAME_LIVING_AREAS
+    if label == "Office":
+        return area == "Office"
+    if label in {"Front Porch", "Back Porch", "Garden Gate"}:
+        return outdoor_entrance
+    if label in {"Reading Corner", "Bay Window", "Fireplace"}:
+        return living
+    if label in {"Entry", "Side Entry"}:
+        return outdoor_entrance
+    if label == "Sunroom":
+        return area == "Sunroom"
+    if label == "Mudroom":
+        return area == "Mudroom"
+    return False
+
+
+def _shared_name_candidates(
+    home: dict[str, Any],
+    target_entity: dict[str, Any],
+    capability: str,
+    area: str,
+    rng: random.Random,
+) -> list[str]:
+    room_names_cf = {name.casefold() for name in home_areas(home)[0]}
+    taken = {entity["name"].casefold() for entity in home["entities"]}
+    area_cf = area.casefold()
+    others_same_cap = [
+        entity
+        for entity in home["entities"]
+        if entity["area"] == area
+        and entity["capability"] == capability
+        and entity is not target_entity
+        and not is_satellite(entity)
+    ]
+    candidates: list[str] = []
+    if not others_same_cap and area_cf not in taken and rng.random() < 0.5:
+        candidates.append(area)
+    for label in _SHARED_NAME_LABELS:
+        if not _shared_name_label_fits(label, area):
+            continue
+        label_cf = label.casefold()
+        if label_cf in taken:
+            continue
+        if label_cf in room_names_cf and label_cf != area_cf:
+            continue
+        candidates.append(label)
+    rng.shuffle(candidates)
+    return candidates
+
+
+def _partner_aliases_safe(partner: dict[str, Any], target_entity: dict[str, Any]) -> None:
+    capability = target_entity.get("capability") or ""
+    target_words = {w.casefold() for w in type_words(target_entity)}
+    for part in list(target_words):
+        for token in part.split():
+            target_words.add(token)
+    if capability in _ENTITY_TEMPLATES:
+        target_words.add(_ENTITY_TEMPLATES[capability][0].casefold())
+    partner["aliases"] = [
+        alias
+        for alias in partner.get("aliases", [])
+        if not any(word in alias.casefold() for word in target_words if word)
+    ]
+
+
+def _shared_name_spoken(
+    shared_name: str,
+    target_entity: dict[str, Any],
+    operation: str,
+    rng: random.Random,
+) -> str | None:
+    capability = target_entity.get("capability")
+    spoken_words = type_words(target_entity)
+    lowered = shared_name.casefold()
+    if capability == "locks" and operation in {"lock", "unlock"}:
+        head = shared_name.split()[0]
+        return lowered if re.search(r"['’]s?$", head) else f"the {lowered}"
+    if not spoken_words:
+        return None
+    type_word = rng.choice(spoken_words)
+    return f"the {lowered} {type_word}"
+
+
+_TYPE_ONLY_CAPABILITIES = frozenset(
+    {"lights", "fans", "switches", "covers", "locks", "media_players", "climate", "vacuums", "lawn_mowers"}
+)
+def _type_only_words(entity: dict[str, Any], capability: str, operation: str) -> list[str]:
+    words = list(type_words(entity))
+    if capability == "locks" and operation not in {"lock", "unlock"}:
+        words = [word for word in words if word != "door"]
+    if capability == "lights":
+        words = [word for word in words if word != "lights"]
+    return words
+
+
+def _type_only_rename(
+    home: dict[str, Any], entity: dict[str, Any], capability: str, word: str, rng: random.Random,
+) -> None:
+    if any(re.search(rf"\b{re.escape(token)}\b", entity["name"].casefold()) for token in word.split()) and rng.random() < 0.6:
+        brands = list(_BRANDS.get(capability, ()))
+        rng.shuffle(brands)
+        taken = {name.casefold() for other in home["entities"] for name in names_of(other)}
+        for brand in brands:
+            candidate = f"{brand} {entity['area']}"
+            if (
+                candidate.casefold() not in taken
+                and candidate.casefold() not in _reserved_names()
+                and word in type_words({**entity, "name": candidate})
+            ):
+                _real_shape_rename(entity, candidate)
+                break
+
+
+def _type_only(
+    home: dict[str, Any],
+    target_entity: dict[str, Any],
+    capability: str,
+    operation: str,
+    index: int,
+    seed: int,
+    rate: float,
+    cap_entities: list[dict[str, Any]],
+) -> str | None:
+    if (capability, operation) == ("vacuums", "clean_area"):
+        return None
+    if rate <= 0.0 or capability not in _TYPE_ONLY_CAPABILITIES or is_satellite(target_entity):
+        return None
+    op_spec = operation_spec(capability, operation)
+    if op_spec is None:
+        return None
+    if op_spec.support not in (SupportLevel.SUPPORTED, SupportLevel.PARTIAL) or not op_spec.tool_name:
+        return None
+    if not entity_supports(target_entity, capability, operation):
+        return None
+    rng = random.Random(zlib.crc32(f"type-only:{index}:{seed}".encode()))
+    if rng.random() >= rate:
+        return None
+    words = _type_only_words(target_entity, capability, operation)
+    if not words:
+        return None
+    word = rng.choice(words)
+    phrase = f"the {word}"
+    remaining = [
+        entity
+        for entity in home["entities"]
+        if entity is target_entity or entity["domain"] != target_entity["domain"] or is_satellite(entity)
+    ]
+    if names_other_device(remaining, target_entity, phrase):
+        return None
+    _type_only_rename(home, target_entity, capability, word, rng)
+    home["entities"][:] = remaining
+    cap_entities[:] = [entity for entity in cap_entities if entity is target_entity]
+    return phrase
+
+
+def _type_only_ask(
+    home: dict[str, Any],
+    target_entity: dict[str, Any],
+    capability: str,
+    operation: str,
+    index: int,
+    seed: int,
+    rate: float,
+    cap_entities: list[dict[str, Any]],
+) -> tuple[str, list[str]] | None:
+    if (capability, operation) == ("vacuums", "clean_area"):
+        return None
+    if rate <= 0.0 or capability not in _TYPE_ONLY_CAPABILITIES or is_satellite(target_entity):
+        return None
+    op_spec = operation_spec(capability, operation)
+    if op_spec is None:
+        return None
+    if op_spec.support not in (SupportLevel.SUPPORTED, SupportLevel.PARTIAL) or not op_spec.tool_name:
+        return None
+    if not entity_supports(target_entity, capability, operation):
+        return None
+    rng = random.Random(zlib.crc32(f"type-only-ask:{index}:{seed}".encode()))
+    if rng.random() >= rate:
+        return None
+    target_words = _type_only_words(target_entity, capability, operation)
+    if not target_words:
+        return None
+    satellite_area = (home.get("sayso_entity_area") or "").casefold()
+    if (target_entity.get("area") or "").casefold() == satellite_area:
+        return None
+    partners = [
+        entity
+        for entity in home["entities"]
+        if entity is not target_entity
+        and entity["domain"] == target_entity["domain"]
+        and not is_satellite(entity)
+        and entity_supports(entity, capability, operation)
+        and (entity.get("area") or "").casefold() != satellite_area
+        and (entity.get("area") or "").casefold() != (target_entity.get("area") or "").casefold()
+    ]
+    rng.shuffle(partners)
+    other = None
+    shared: list[str] = []
+    for partner in partners:
+        candidate_words = [word for word in target_words if word in _type_only_words(partner, capability, operation)]
+        if candidate_words:
+            other, shared = partner, candidate_words
+            break
+    if other is None:
+        areas, floors = home_areas(home)
+        available = [
+            area for area in areas
+            if area.casefold() != satellite_area and area.casefold() != (target_entity.get("area") or "").casefold()
+        ]
+        rng.shuffle(available)
+        owners = tuple(home.get("owners") or ())
+        for area in available:
+            for _attempt in range(6):
+                taken = {e["entity_id"].split(".", 1)[1] for e in home["entities"]}
+                name = _random_entity_name(
+                    capability, area, len(home["entities"]), index, rng, taken=taken,
+                    **({"owners": owners} if owners else {}),
+                )
+                if is_satellite_name(name) or name.casefold() == target_entity["name"].casefold():
+                    continue
+                injected = make_entity(
+                    name=name, capability=capability, area=area,
+                    floor=floors.get(area, "Main Floor"), rng=rng,
+                )
+                candidate_words = [
+                    word for word in target_words if word in _type_only_words(injected, capability, operation)
+                ]
+                if candidate_words and entity_supports(injected, capability, operation):
+                    other, shared = injected, candidate_words
+                    break
+            if other is not None:
+                break
+    if other is None or not shared:
+        return None
+    word = rng.choice(shared)
+    phrase = f"the {word}"
+    pool = list(home["entities"])
+    if other not in pool:
+        pool.append(other)
+    remaining = [
+        entity
+        for entity in pool
+        if entity is target_entity or entity is other or entity["domain"] != target_entity["domain"] or is_satellite(entity)
+    ]
+    if names_other_device([target_entity, other], target_entity, phrase) or names_other_device([target_entity, other], other, phrase):
+        return None
+    home["entities"][:] = remaining
+    cap_entities[:] = [entity for entity in (target_entity, other) if entity in home["entities"]]
+    _type_only_rename(home, target_entity, capability, word, rng)
+    _type_only_rename(home, other, capability, word, rng)
+    candidates = [target_entity["name"], other["name"]]
+    if candidates[0].casefold() == candidates[1].casefold():
+        return None
+    rng.shuffle(candidates)
+    return phrase, candidates
+
+
+def _shared_name_disambig(
+    home: dict[str, Any],
+    target_entity: dict[str, Any],
+    capability: str,
+    operation: str,
+    index: int,
+    seed: int,
+    rate: float,
+) -> str | None:
+    if rate <= 0.0:
+        return None
+    if capability not in _SHARED_NAME_CAPABILITIES or (capability, operation) in _SHARED_NAME_SKIP_OPS:
+        return None
+    if is_satellite(target_entity):
+        return None
+    rng = random.Random(zlib.crc32(f"shared-name:{index}:{seed}".encode()))
+    if rng.random() >= rate:
+        return None
+    area = target_entity["area"]
+    partners = list(_SHARED_NAME_PARTNERS.get(capability, ()))
+    rng.shuffle(partners)
+    labels = _shared_name_candidates(home, target_entity, capability, area, rng)
+    if not labels or not partners:
+        return None
+    floors = home_areas(home)[1]
+    floor = floors.get(area, "Main Floor")
+    owners = tuple(home.get("owners") or ())
+    twin: dict[str, Any] | None = None
+    for shared_name in labels:
+        twin = None
+        for partner_cap in partners:
+            in_room = [
+                entity
+                for entity in home["entities"]
+                if entity is not target_entity
+                and entity["capability"] == partner_cap
+                and entity["area"] == area
+                and not is_satellite(entity)
+            ]
+            inject_rng = random.Random(
+                zlib.crc32(f"shared-name-inject:{index}:{seed}:{partner_cap}:{shared_name}".encode())
+            )
+            if inject_rng.random() < 0.65 or not in_room:
+                slug_taken = {e["entity_id"].split(".", 1)[1] for e in home["entities"]}
+                temp = _random_entity_name(
+                    partner_cap, area, len(home["entities"]), index, rng,
+                    taken=slug_taken, **({"owners": owners} if owners else {}),
+                )
+                if is_satellite_name(temp):
+                    continue
+                needed = set(_ENTITY_TEMPLATES[partner_cap][2])
+                twin = make_entity(
+                    name=temp,
+                    capability=partner_cap,
+                    area=area,
+                    floor=floor,
+                    rng=rng,
+                    features=tuple(sorted(needed)),
+                    aliases=[],
+                )
+                break
+            twin = rng.choice(in_room)
+            break
+        if twin is None:
+            continue
+        spoken_rng = random.Random(
+            zlib.crc32(f"shared-name-phrase:{index}:{seed}:{shared_name}".encode())
+        )
+        spoken_words = type_words(target_entity)
+        phrase = _shared_name_spoken(shared_name, target_entity, operation, spoken_rng)
+        if phrase is None:
+            continue
+        if names_other_device(home["entities"], target_entity, phrase):
+            continue
+        if operation in {"turn_on", "turn_off"} and not any(
+            word in phrase.casefold() for word in spoken_words
+        ):
+            continue
+        idx = home["entities"].index(target_entity)
+        if twin in home["entities"]:
+            home["entities"].remove(twin)
+        home["entities"].remove(target_entity)
+        home["entities"].insert(idx, twin)
+        home["entities"].insert(idx + 1, target_entity)
+        _real_shape_rename(twin, shared_name)
+        _real_shape_rename(target_entity, shared_name)
+        _partner_aliases_safe(twin, target_entity)
+        remove_canonical_alias_collisions(home["entities"])
+        return phrase
+    return None
+
+
 def _lock_light_pair(
     home: dict[str, Any], light: dict[str, Any], index: int, seed: int, rate: float,
 ) -> list[tuple[dict[str, Any], str]] | None:
@@ -709,6 +1182,9 @@ def build_scenario(
     colour_vocab_extended_rate: float = 0.0,
     lamp_alias_lamps_only: bool = False,
     lock_light_pair_rate: float = 0.0,
+    shared_name_rate: float = 0.0,
+    type_only_rate: float = 0.0,
+    type_only_ask_rate: float = 0.0,
 ) -> dict[str, Any]:
     rng = random.Random(
         (seed << 20)
@@ -815,9 +1291,12 @@ def build_scenario(
         usable = [entity for entity in cap_entities if _usable_aliases(entity, home)]
         if usable:
             cap_entities = usable
+    type_only_first = False
+    if capability in {"fans", "switches"} and type_only_rate > 0.0:
+        type_only_first = random.Random(zlib.crc32(f"type-only-first:{index}:{seed}".encode())).random() < TYPE_ONLY_FIRST_RATE
     generic = None
     shared_word = None
-    if generated_home and robustness == "ordinary" and family in {None, "ordinary", "settings"} and cap_entities:
+    if not type_only_first and generated_home and robustness == "ordinary" and family in {None, "ordinary", "settings"} and cap_entities:
         generic = _generic_contrast_target(
             home, cap_entities, capability, operation, index, seed, generic_noun_extended_rate
         )
@@ -830,7 +1309,8 @@ def build_scenario(
         spoken_as_light = _switch_spoken_as_light(home, cap_entities, index, seed)
     appliance = None
     if (
-        generated_home
+        not type_only_first
+        and generated_home
         and robustness in {"ordinary", "multi_action"}
         and family in {None, "ordinary"}
     ):
@@ -849,6 +1329,44 @@ def build_scenario(
         target_entity = appliance[0]
     else:
         target_entity = pick_target(cap_entities, index, target_usage) if cap_entities else None
+    shared_name_phrase = None
+    if (
+        not type_only_first
+        and generated_home
+        and robustness == "ordinary"
+        and family in {None, "ordinary"}
+        and targeting == "individual"
+        and generic is None
+        and shared_word is None
+        and spoken_as_light is None
+        and appliance is None
+        and target_entity is not None
+    ):
+        shared_name_phrase = _shared_name_disambig(
+            home, target_entity, capability, operation, index, seed, shared_name_rate,
+        )
+    type_only_phrase = None
+    type_only_ask = None
+    type_only_eligible = (
+        generated_home
+        and robustness == "ordinary"
+        and family in {None, "ordinary"}
+        and targeting == "individual"
+        and generic is None
+        and shared_word is None
+        and spoken_as_light is None
+        and appliance is None
+        and shared_name_phrase is None
+        and target_entity is not None
+    )
+    if type_only_eligible and type_only_ask_rate > 0.0:
+        type_only_ask = _type_only_ask(
+            home, target_entity, capability, operation, index, seed, type_only_ask_rate, cap_entities,
+        )
+    if type_only_ask is None and type_only_eligible:
+        type_only_phrase = _type_only(
+            home, target_entity, capability, operation, index, seed, type_only_rate, cap_entities,
+        )
     lock_light = None
     if (
         robustness == "multi_action"
@@ -899,6 +1417,14 @@ def build_scenario(
         scenario["spoken_targets"] = {appliance[0]["name"]: appliance[1]}
         if target_entity is appliance[0]:
             scenario["variant_tag"] = "appliance_v7"
+    if shared_name_phrase is not None and target_entity is not None:
+        scenario["spoken_targets"] = {target_entity["name"]: shared_name_phrase}
+    if type_only_phrase is not None and target_entity is not None:
+        scenario["spoken_targets"] = {target_entity["name"]: type_only_phrase}
+    if type_only_ask is not None and target_entity is not None:
+        scenario["spoken_targets"] = {name: type_only_ask[0] for name in type_only_ask[1]}
+        scenario["type_only_ask"] = True
+        scenario["type_only_candidates"] = list(type_only_ask[1])
     if robustness == "exclusion" and len(cap_entities) >= 2:
         in_area = [e for e in cap_entities if e["area"] == home["sayso_entity_area"]]
         if len(in_area) >= 3 and rng.random() < 0.6:
@@ -986,6 +1512,10 @@ def build_scenario(
         phrase = _short_lock_phrase(home, lock, lock_operation)
         if phrase:
             scenario["spoken_targets"] = {**scenario.get("spoken_targets", {}), lock["name"]: phrase}
+    if type_only_ask is not None and "variant_tag" not in scenario:
+        scenario["variant_tag"] = "type_only_ask"
+    elif type_only_phrase is not None and "variant_tag" not in scenario:
+        scenario["variant_tag"] = "type_only"
     scenario["semantic_id"] = semantic_id(scenario)
     scenario["tier"] = CAPABILITIES[capability].tier
     return scenario
