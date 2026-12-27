@@ -768,6 +768,84 @@ def apply_floor_word_names(entities: list[dict[str, Any]], rng: random.Random, t
             _real_shape_rename(entity, name)
             break
 
+WIDE_LOCK_COVER_NAMES_RATE = 0.0
+
+_GARAGE_LIKE_AREAS = frozenset({"Garage", "Workshop", "Shed", "Carport"})
+_GATE_AREAS = frozenset({"Driveway", "Front Yard", "Backyard", "Side Yard", "Garden"})
+_WIDE_COVER_GENERIC = (
+    ("Curtains", "curtain", "curtains"),
+    ("Curtain", "curtain", "curtain"),
+    ("Drapes", "curtain", "drapes"),
+    ("Shades", "shade", "shades"),
+    ("Shade", "shade", "shade"),
+    ("Roller Shades", "shade", "shades"),
+    ("Blackout Shades", "shade", "shades"),
+    ("Window Shades", "shade", "shades"),
+    ("Blind", "blind", "blind"),
+    ("Roller Blind", "blind", "blind"),
+    ("Blackout Blind", "blind", "blind"),
+    ("Window Blind", "blind", "blind"),
+    ("Sheer Curtains", "curtain", "curtains"),
+)
+_WIDE_LOCK_PLAIN = (
+    "Front Door", "Back Door", "Side Door", "Rear Door", "Entry Door", "Patio Door",
+    "French Door", "Sliding Door", "Glass Door", "Utility Door", "Side Gate",
+    "Back Gate", "Front Gate", "Rear Gate",
+)
+
+
+def set_wide_lock_cover_names_rate(rate: float) -> None:
+    global WIDE_LOCK_COVER_NAMES_RATE
+    WIDE_LOCK_COVER_NAMES_RATE = rate
+
+
+def _wide_candidate_free(name: str, capability: str, taken: set[str]) -> bool:
+    lowered = name.casefold()
+    holdout_phrases = [*_HOLDOUT_ROLES.get(capability, ()), *_HOLDOUT_BRANDS.get(capability, ())]
+    return (
+        _slug(name) not in taken
+        and lowered not in _reserved_names()
+        and not any(phrase.casefold() in lowered for phrase in holdout_phrases)
+    )
+
+
+def _wide_cover_pick(area: str, wide_rng: random.Random, taken: set[str]) -> tuple[str, str, str | None, bool] | None:
+    if area in _GARAGE_LIKE_AREAS:
+        candidates: list[tuple[str, str, str | None, bool]] = [
+            ("Garage Door", "garage", None, True)
+            if area == "Garage"
+            else (f"{area} Garage Door", "garage", "garage door", False)
+        ]
+    elif area in _GATE_AREAS:
+        candidates = [(f"{area} Gate", "gate", "gate", False)]
+    elif area in _OUTDOOR_AREAS:
+        candidates = [(f"{area} Awning", "awning", "awning", False)]
+    else:
+        candidates = [(f"{area} {suffix}", device_class, noun, False)
+                      for suffix, device_class, noun in _WIDE_COVER_GENERIC]
+    wide_rng.shuffle(candidates)
+    for name, device_class, noun, single in candidates:
+        if _wide_candidate_free(name, "covers", taken):
+            return name, device_class, noun, single
+    return None
+
+
+def _wide_lock_pick(wide_rng: random.Random, taken: set[str]) -> tuple[str, str | None, str | None, bool] | None:
+    candidates: list[tuple[str, str | None, str | None, bool]] = [(name, None, None, True) for name in _WIDE_LOCK_PLAIN]
+    for brand in _BRANDS["locks"]:
+        candidates.extend([
+            (brand, None, None, True),
+            (f"{brand} Door", None, None, True),
+            (f"{brand} Gate", None, None, True),
+            (f"{brand} Smart Lock", None, None, True),
+            (f"{brand} Lock", None, None, True),
+        ])
+    wide_rng.shuffle(candidates)
+    for name, device_class, noun, single in candidates:
+        if _wide_candidate_free(name, "locks", taken):
+            return name, device_class, noun, single
+    return None
+
 def _slug(name: str) -> str:
     return "".join(char.casefold() if char.isalnum() else "_" for char in name).strip("_")
 
@@ -1236,6 +1314,8 @@ def generate_home(
     fresh_rng = random.Random(f"fresh-words:{index}:{size}")
     floor_rng = random.Random(f"floor-thermostat:{index}:{size}")
     floor_word_rng = random.Random(f"floor-word-names:{index}:{size}")
+    wide_rng = (random.Random(zlib.crc32(f"wide-lock-cover-names:{index}:{size}".encode()))
+                if WIDE_LOCK_COVER_NAMES_RATE > 0 and not holdout else None)
     if FLOOR_WORD_NAME_RATE > 0 and not holdout and floor_word_rng.random() < FLOOR_WORD_NAME_RATE:
         variant = floor_word_rng.choice(_FLOOR_NAME_VARIANTS)
         floors = {area: variant.get(floor, floor) for area, floor in floors.items()}
@@ -1245,14 +1325,22 @@ def generate_home(
             capability, area, slot, index, rng, taken, owners,
             bare_name_rate=bare_name_rate, holdout=holdout,
         )
+        wide_device_class: str | None = None
+        wide_noun: str | None = None
+        wide_single = False
         if not holdout:
             name = fresh_word_name(name, area, fresh_rng, taken)
             if capability == "climate":
                 name = floor_thermostat_name(floors[area], floor_rng, taken) or name
+            if wide_rng is not None and capability in {"covers", "locks"} and wide_rng.random() < WIDE_LOCK_COVER_NAMES_RATE:
+                picked = (_wide_cover_pick(area, wide_rng, taken) if capability == "covers"
+                          else _wide_lock_pick(wide_rng, taken))
+                if picked is not None:
+                    name, wide_device_class, wide_noun, wide_single = picked
         taken.add(_slug(name))
-        noun = _ENTITY_TEMPLATES[capability][0].lower()
+        noun = wide_noun or _ENTITY_TEMPLATES[capability][0].lower()
         bare = not name.casefold().startswith(area.casefold())
-        if capability in {"scripts", "scenes", "todo_lists"} or bare:
+        if capability in {"scripts", "scenes", "todo_lists"} or bare or wide_single:
             aliases = [name]
         else:
             aliases = list(dict.fromkeys([name, f"{area} {noun}"]))
@@ -1268,7 +1356,8 @@ def generate_home(
             aliases.append(nickname)
             used_nicknames.add(nickname.casefold())
         entities.append(make_entity(name=name, capability=capability, area=area,
-                                    floor=floors[area], rng=rng, aliases=aliases))
+                                    floor=floors[area], rng=rng, aliases=aliases,
+                                    device_class=wide_device_class))
 
     if size >= 16:
         lights = [entity for entity in entities if entity["capability"] == "lights"]
