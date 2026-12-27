@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import random
+import re
 import zlib
 from collections import Counter
 from typing import Any
@@ -19,7 +20,7 @@ from generators.capability_registry import (
     required_features,
     trainable_operations,
 )
-from generators.gold import gold_from_scenario, names_of, target_names_from_expected
+from generators.gold import expected_action, gold_from_scenario, names_of, target_names_from_expected
 from generators.correction import entity_name_contains_area
 from generators.tools import EXTENDED_LIGHT_COLOURS, namespaced_tool_name
 from generators.planning import GENERIC_CONTRAST_RATE
@@ -623,6 +624,47 @@ def _shared_word_disambig_target(
     return entity, rng.choice(alias_options)
 
 
+def _words(text: str) -> set[str]:
+    return set(re.findall(r"[\w'’]+", text.casefold()))
+
+
+def _short_lock_phrase(home: dict[str, Any], lock: dict[str, Any], operation: str) -> str | None:
+    head, _, tail = lock["name"].rpartition(" ")
+    if tail.casefold() != "lock" or not head:
+        return None
+    words = _words(head)
+    if operation == "unlock" and not ("door" in words and _words(lock["area"]) <= words):
+        return None
+    if any(words <= _words(area) for area in home_areas(home)[0]):
+        return None
+    if any(
+        words <= _words(f"{name} {entity['area']}")
+        for entity in home["entities"] if entity is not lock
+        for name in names_of(entity)
+    ):
+        return None
+    return head if re.search(r"['’]s?$", head.split()[0]) else f"the {head}"
+
+
+def _lock_light_pair(
+    home: dict[str, Any], light: dict[str, Any], index: int, seed: int, rate: float,
+) -> list[tuple[dict[str, Any], str]] | None:
+    if rate <= 0.0:
+        return None
+    rng = random.Random(zlib.crc32(f"lock-light-pair:{index}:{seed}".encode()))
+    if rng.random() >= rate:
+        return None
+    locks = [entity for entity in home["entities"] if entity["capability"] == "locks"]
+    if not locks:
+        return None
+    pair = [
+        (rng.choice(locks), rng.choice(("lock", "unlock"))),
+        (light, rng.choice(("turn_on", "turn_off"))),
+    ]
+    rng.shuffle(pair)
+    return pair
+
+
 def pick_target(
     cap_entities: list[dict[str, Any]], index: int, usage: Counter[str] | None
 ) -> dict[str, Any]:
@@ -666,6 +708,7 @@ def build_scenario(
     generic_noun_extended_rate: float = 0.0,
     colour_vocab_extended_rate: float = 0.0,
     lamp_alias_lamps_only: bool = False,
+    lock_light_pair_rate: float = 0.0,
 ) -> dict[str, Any]:
     rng = random.Random(
         (seed << 20)
@@ -806,6 +849,16 @@ def build_scenario(
         target_entity = appliance[0]
     else:
         target_entity = pick_target(cap_entities, index, target_usage) if cap_entities else None
+    lock_light = None
+    if (
+        robustness == "multi_action"
+        and capability == "lights"
+        and operation in {"turn_on", "turn_off"}
+        and len(cap_entities) >= 2
+    ):
+        lock_light = _lock_light_pair(home, target_entity, index, seed, lock_light_pair_rate)
+    if lock_light:
+        operation = next(op for entity, op in lock_light if entity is target_entity)
     scenario: dict[str, Any] = {
         "scenario_index": index,
         "attempt": attempt,
@@ -858,7 +911,10 @@ def build_scenario(
         else:
             scenario["target_entities"] = cap_entities[:2]
             scenario["excluded_names"] = [cap_entities[2]["name"]] if len(cap_entities) > 2 else []
-    if robustness == "multi_action" and len(cap_entities) >= 2:
+    if lock_light:
+        scenario["target_entities"] = [entity for entity, _ in lock_light]
+        scenario["targeting"] = "multiple"
+    elif robustness == "multi_action" and len(cap_entities) >= 2:
         if _is_timer_pair(index, seed):
             scenario["target_entities"] = [target_entity]
             scenario["timer_companion"] = True
@@ -868,7 +924,13 @@ def build_scenario(
                       and trainable_operations(CAPABILITIES[e["capability"]])]
             scenario["target_entities"] = [target_entity, rng.choice(others)] if others else cap_entities[:2]
         scenario["targeting"] = "multiple"
-    scenario["expected"] = gold_from_scenario(scenario, rng)
+    if lock_light:
+        scenario["expected"] = {
+            "kind": "action",
+            "calls": [call for entity, op in lock_light for call in expected_action(entity, op, rng)["calls"]],
+        }
+    else:
+        scenario["expected"] = gold_from_scenario(scenario, rng)
     colour = _colour_vocab_extended_colour(capability, operation, index, seed, colour_vocab_extended_rate)
     if colour is not None and _set_expected_light_colour(scenario["expected"], colour):
         scenario["variant_tag"] = "colour_v3"
@@ -919,6 +981,11 @@ def build_scenario(
         suffix = suffix_alias(target_entity["name"])
         if suffix and not suffix_collides(suffix, target_entity, home["entities"]) and suffix_rng.random() < SUFFIX_SPOKEN_RATE:
             scenario["spoken_targets"] = {target_entity["name"]: suffix}
+    if lock_light:
+        lock, lock_operation = next(item for item in lock_light if item[0] is not target_entity)
+        phrase = _short_lock_phrase(home, lock, lock_operation)
+        if phrase:
+            scenario["spoken_targets"] = {**scenario.get("spoken_targets", {}), lock["name"]: phrase}
     scenario["semantic_id"] = semantic_id(scenario)
     scenario["tier"] = CAPABILITIES[capability].tier
     return scenario
