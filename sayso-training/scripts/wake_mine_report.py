@@ -24,6 +24,7 @@ from sayso.wake.sessions import ingest_session, list_sessions, load_session
 
 LABELS = ("positive", "negative", "unsure")
 MANIFEST_NAME = "wake_cleanup_manifest.json"
+KODA_AUTO_MANIFEST_STEM = "koda_auto_positive"
 LFM_ROOT = "training"
 
 
@@ -60,6 +61,8 @@ def _record_dirs(spool: Path) -> list[Path]:
 def _legacy_rows(spool: Path) -> list[dict]:
     rows = []
     for wav in sorted(spool.glob("*.wav")):
+        if wav.stem == KODA_AUTO_MANIFEST_STEM:
+            continue
         sidecar = wav.with_suffix(".json")
         if not sidecar.is_file():
             continue
@@ -95,6 +98,14 @@ def load(spool: Path) -> list[dict]:
     return rows
 
 
+def _refresh_koda_auto_positive_manifest(spool: Path) -> int:
+    try:
+        from scripts.wake_mine_koda_label import refresh_koda_auto_positive_manifest
+    except ModuleNotFoundError:
+        from wake_mine_koda_label import refresh_koda_auto_positive_manifest
+    return refresh_koda_auto_positive_manifest(spool)
+
+
 def ingest(spool: Path) -> int:
     acked = 0
     for record_dir in _record_dirs(spool):
@@ -106,6 +117,8 @@ def ingest(spool: Path) -> int:
         write_ack(spool, capture_id)
         print(f"acked {capture_id}")
         acked += 1
+    koda_auto = _refresh_koda_auto_positive_manifest(spool)
+    print(f"koda_auto_positive {koda_auto}")
     return acked
 
 

@@ -180,6 +180,10 @@ Wording pile v3 (`training/configs/piles/wording_v3.jsonl`, sha256 cabfae63603fe
 
 ## SaySo trainer
 
+### Wake mining: automatic positive Koda manifest (2026-12-30)
+
+`sayso-training/scripts/wake_mine_koda_label.py` writes `koda_auto_positive.json` on the mining spool (`source: automatic`, label `positive`, capture ids only). Qualification requires `records/<id>/record.json` with `provider=koda_stream`, `fired=true`, a Koda ONNX basename in `model_path` (name contains `koda`, not a SaySo-only model), no manual `label`, no conflicting `phrase`, plus matching `outcomes/<id>.wake.json` (`kind=wake`, `accepted=true`, `suppressed=false`) and `outcomes/<id>.stt.json` (`kind=stt`, nonempty `stt_run_id` and `transcript`, no nonempty `failed_reason`, `underflow` not true). It does not edit `record.json` or include command text; `wake_mine_report.py --ingest` calls the same refresh via a scripts-dir import that also works under `from scripts import wake_mine_report`. The mining report ignores `koda_auto_positive` as a legacy clip stem. Verified with ephemeral spools exercising qualify/refresh paths, `python -m pytest scripts/test_wake_mine_report.py -q` from `sayso-training/` with `vendor/SaySo` initialized, and `git diff --check`.
+
 ### ROCm 10.2 and torch 2.14 for the trainer (2026-11-20)
 llm VM, RX 7900 XTX. v19 350M final checkpoint, batch 4 x 1024 random tokens, bf16, gradient checkpointing, AdamW, median of 10 steps.
 

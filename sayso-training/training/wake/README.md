@@ -75,11 +75,18 @@ The Pi mines windows that fire, near-threshold windows, and a small sample of
 low-scoring ones, with 0.5 s of audio on each side and the HA STT transcript.
 Mining only covers Koda once the Pi runs an Koda model.
 
+`--ingest` also refreshes `SPOOL/koda_auto_positive.json`: capture ids with
+accepted `koda_stream` firings and linked successful STT outcomes (`source`:
+`automatic`, label `positive` only; no command text). Re-run after late outcomes
+or manual `record.json` labels without editing records:
+
 ```bash
 # pull, verify + ack, push acks (the satellite then deletes acked records)
 rsync -a pi@192.168.1.54:/var/lib/sayso-satellite/wake-mining/ SPOOL/
 python3 scripts/wake_mine_report.py SPOOL --ingest
 rsync -a SPOOL/acks/ pi@192.168.1.54:/var/lib/sayso-satellite/wake-mining/acks/
+
+python3 scripts/wake_mine_koda_label.py SPOOL
 
 # classify: wake / false_positive / missed_wake / near_miss, and export sets
 uv run --no-project --with faster-whisper --with numpy \
